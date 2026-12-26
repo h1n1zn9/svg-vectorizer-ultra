@@ -6,6 +6,15 @@ __pycache__/
 venv/
 env/
 
+# Build & output artifacts
+*.exe
+build/
+dist/
+output/
+*.spec
+*.log
+931698357_*.jpg
+
 # Secrets & local config
 .env
 .env.*

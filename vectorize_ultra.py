@@ -6,24 +6,59 @@ fitting and Chromium feedback. Cel mode preserves the alpha silhouette
 and dark underpainting. Both modes emit only native SVG geometry.
 """
 
-import os
-import sys
-import math
-import time
+import contextlib
+import functools
 import heapq
 import itertools
+import math
+import os
+import sys
+import time
 from collections import defaultdict
 
-import numpy as np
 import cv2
-from PIL import Image
-from skimage.segmentation import slic
+import numpy as np
+from PIL import Image, ImageOps
 from skimage import data, feature
+from skimage.segmentation import slic
+
+DEFAULT_MAX_PIXELS = 16_000_000
 
 
 # ============================================================================
-# Common Utilities (Color, Formatting, Fast Lab, K-Means++, Curve Fitting)
+# Common Utilities (Image Loading, Color, Formatting, Fast Lab, K-Means++)
 # ============================================================================
+
+def load_rgba(src_path, max_pixels=DEFAULT_MAX_PIXELS):
+    """Open an image once, apply EXIF orientation, and cap extreme dimensions."""
+    with Image.open(src_path) as im:
+        im = ImageOps.exif_transpose(im)
+        if max_pixels and im.width * im.height > max_pixels:
+            scale = math.sqrt(max_pixels / (im.width * im.height))
+            nw = max(1, int(round(im.width * scale)))
+            nh = max(1, int(round(im.height * scale)))
+            resample = getattr(Image, "Resampling", Image).LANCZOS
+            im = im.resize((nw, nh), resample)
+        return np.array(im.convert("RGBA"))
+
+
+def decontaminate_alpha(rgb_f32, alpha, opaque_thresh=220, fg=None):
+    """Extrapolate nearest opaque RGB into semi-transparent fringe pixels."""
+    opaque = alpha >= opaque_thresh
+    if not opaque.any():
+        opaque = fg if fg is not None else (alpha >= 127.5)
+    if not opaque.any() or opaque.all():
+        return rgb_f32.copy()
+    _, nn_idx = cv2.distanceTransformWithLabels(
+        (~opaque).astype(np.uint8), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL
+    )
+    opaque_coords = np.flatnonzero(opaque.ravel())
+    flat_rgb = rgb_f32.reshape(-1, 3)
+    nn_flat = np.clip(nn_idx.ravel() - 1, 0, len(opaque_coords) - 1)
+    return np.where(
+        opaque[..., None], rgb_f32, flat_rgb[opaque_coords[nn_flat]].reshape(rgb_f32.shape)
+    ).astype(np.float32)
+
 
 def hex_color(rgb):
     r, g, b = (int(round(float(x))) for x in np.clip(rgb, 0, 255))
@@ -36,18 +71,13 @@ def fmt(v, dec=1):
     r = round(float(v), dec)
     if abs(r) < 10 ** (-dec - 1):
         return "0"
-    if dec == 1:
-        s = f"{r:.1f}"
-    elif dec == 2:
-        s = f"{r:.2f}"
-    else:
-        s = f"{r:.0f}"
+    s = f"{r:.{dec}f}" if dec > 0 else f"{r:.0f}"
     if "." in s:
         s = s.rstrip("0").rstrip(".")
     if s.startswith("0."):
-        s = s[1:]
-    elif s.startswith("-0."):
-        s = "-" + s[2:]
+        return s[1:]
+    if s.startswith("-0."):
+        return "-" + s[2:]
     return s
 
 
@@ -66,14 +96,12 @@ def rgb_list_to_lab(rgb_arr):
 
 
 def rgb1_to_lab_fast(r, g, b):
-    sr = r / 255.0
-    sg = g / 255.0
-    sb = b / 255.0
+    sr, sg, sb = r / 255.0, g / 255.0, b / 255.0
     lr = sr / 12.92 if sr <= 0.04045 else ((sr + 0.055) / 1.055) ** 2.4
     lg = sg / 12.92 if sg <= 0.04045 else ((sg + 0.055) / 1.055) ** 2.4
     lb = sb / 12.92 if sb <= 0.04045 else ((sb + 0.055) / 1.055) ** 2.4
     x = (0.4124564 * lr + 0.3575761 * lg + 0.1804375 * lb) / 0.95047
-    y = (0.2126729 * lr + 0.7151522 * lg + 0.0721750 * lb)
+    y = 0.2126729 * lr + 0.7151522 * lg + 0.0721750 * lb
     z = (0.0193339 * lr + 0.1191920 * lg + 0.9503041 * lb) / 1.08883
     fx = x ** (1.0 / 3.0) if x > 0.008856 else 7.787 * x + 16.0 / 116.0
     fy = y ** (1.0 / 3.0) if y > 0.008856 else 7.787 * y + 16.0 / 116.0
@@ -87,8 +115,7 @@ def compute_lab_gradient(rgb_u8):
     for c in range(3):
         gx = cv2.Scharr(lab[..., c], cv2.CV_32F, 1, 0) / 32.0
         gy = cv2.Scharr(lab[..., c], cv2.CV_32F, 0, 1) / 32.0
-        w = 1.15 if c == 0 else 1.0
-        g2 += w * (gx * gx + gy * gy)
+        g2 += (1.15 if c == 0 else 1.0) * (gx * gx + gy * gy)
     return np.sqrt(g2)
 
 
@@ -106,11 +133,9 @@ def fast_kmeans_pp(X, K, n_iter=30, seed=42):
             break
         probs = min_d2 / tot
         probs /= float(probs.sum())
-        idx = int(rng.choice(N, p=probs))
-        c_new = X[idx].copy()
+        c_new = X[int(rng.choice(N, p=probs))].copy()
         centers.append(c_new)
-        d2 = np.sum((X - c_new) ** 2, axis=1)
-        np.minimum(min_d2, d2, out=min_d2)
+        np.minimum(min_d2, np.sum((X - c_new) ** 2, axis=1), out=min_d2)
     centers = np.asarray(centers, dtype=np.float32)
     K_eff = len(centers)
     if K_eff <= 1:
@@ -119,8 +144,7 @@ def fast_kmeans_pp(X, K, n_iter=30, seed=42):
     X2 = np.sum(X * X, axis=1, keepdims=True)
     for _ in range(n_iter):
         C2 = np.sum(centers * centers, axis=1)[None, :]
-        dists = X2 + C2 - 2.0 * (X @ centers.T)
-        lbl = np.argmin(dists, axis=1)
+        lbl = np.argmin(X2 + C2 - 2.0 * (X @ centers.T), axis=1)
         counts = np.bincount(lbl, minlength=K_eff).astype(np.float32)
         new_c = np.zeros_like(centers)
         for j in range(3):
@@ -139,11 +163,14 @@ def fast_kmeans_pp(X, K, n_iter=30, seed=42):
 # Automatic Domain Classifier (Cel/Lineart vs Photorealistic/Continuous-Tone)
 # ============================================================================
 
-def detect_image_domain(src_path):
-    rgba = np.array(Image.open(src_path).convert("RGBA"))
+def detect_image_domain(src_or_rgba, max_pixels=DEFAULT_MAX_PIXELS):
+    rgba = (
+        src_or_rgba
+        if isinstance(src_or_rgba, np.ndarray)
+        else load_rgba(src_or_rgba, max_pixels=max_pixels)
+    )
     rgb = rgba[..., :3]
-    a = rgba[..., 3]
-    fg = a >= 128
+    fg = rgba[..., 3] >= 128
     has_transparency = float((~fg).mean()) > 0.01
     if not fg.any():
         return "cel", {
@@ -164,17 +191,15 @@ def detect_image_domain(src_path):
     flat_frac = float((g[fg] < 1.2).mean())
     sharp_dark = float(((L[fg] < 32.0) & (g[fg] > 12.0)).mean())
 
-    # Quantized Lab histogram bins (16x16x16) covering 90% of fg pixels
     q = (lab[fg] // 16).astype(np.int32)
     hidx = q[:, 0] * 256 + q[:, 1] * 16 + q[:, 2]
     _, cnts = np.unique(hidx, return_counts=True)
     cnts = np.sort(cnts)[::-1]
     bins_90 = int(np.searchsorted(np.cumsum(cnts) / max(1, cnts.sum()), 0.90)) + 1
 
-    # Cel/lineart: strong crisp dark outlines + compact color histogram, OR ultra-flat graphic
     is_cel = (sharp_dark >= 0.018 and bins_90 <= 22) or (bins_90 <= 10 and flat_frac >= 0.68)
     mode = "cel" if is_cel else "photo"
-    info = {
+    return mode, {
         "mode": mode,
         "has_transparency": has_transparency,
         "flat_frac": round(flat_frac, 3),
@@ -182,7 +207,6 @@ def detect_image_domain(src_path):
         "bins_90": bins_90,
         "size": (rgb.shape[1], rgb.shape[0]),
     }
-    return mode, info
 
 
 # ============================================================================
@@ -194,26 +218,15 @@ def extract_planar_graph(lmap):
     pad = np.pad(lmap, 1, mode="constant", constant_values=0)
     stride = W + 1
 
-    top = pad[:-1, 1:-1]
-    bot = pad[1:, 1:-1]
+    top, bot = pad[:-1, 1:-1], pad[1:, 1:-1]
     hy, hx = np.nonzero(top != bot)
-    h_v0 = hy * stride + hx
-    h_v1 = hy * stride + (hx + 1)
-    h_left = top[hy, hx]
-    h_right = bot[hy, hx]
-
-    lft = pad[1:-1, :-1]
-    rgt = pad[1:-1, 1:]
+    lft, rgt = pad[1:-1, :-1], pad[1:-1, 1:]
     vy, vx = np.nonzero(lft != rgt)
-    v_v0 = vy * stride + vx
-    v_v1 = (vy + 1) * stride + vx
-    v_left = rgt[vy, vx]
-    v_right = lft[vy, vx]
 
-    e_v0 = np.concatenate([h_v0, v_v0])
-    e_v1 = np.concatenate([h_v1, v_v1])
-    e_left = np.concatenate([h_left, v_left])
-    e_right = np.concatenate([h_right, v_right])
+    e_v0 = np.concatenate([hy * stride + hx, vy * stride + vx])
+    e_v1 = np.concatenate([hy * stride + (hx + 1), (vy + 1) * stride + vx])
+    e_left = np.concatenate([top[hy, hx], rgt[vy, vx]])
+    e_right = np.concatenate([bot[hy, hx], lft[vy, vx]])
 
     flip = e_left > e_right
     u0 = np.where(flip, e_v1, e_v0)
@@ -225,8 +238,7 @@ def extract_planar_graph(lmap):
     vert_edges = defaultdict(list)
     u0_l, u1_l = u0.tolist(), u1.tolist()
     for ei in range(n_edges):
-        a = u0_l[ei]
-        b = u1_l[ei]
+        a, b = u0_l[ei], u1_l[ei]
         vert_edges[a].append((ei, b, True))
         vert_edges[b].append((ei, a, False))
 
@@ -234,48 +246,12 @@ def extract_planar_graph(lmap):
     l_lo_l, l_hi_l = l_lo.tolist(), l_hi.tolist()
     chains = []
 
-    junctions = [v for v, elist in vert_edges.items() if len(elist) != 2]
-    for jv in junctions:
-        for ei, nb, fwd in vert_edges[jv]:
-            if visited[ei]:
-                continue
-            lo = l_lo_l[ei]
-            hi = l_hi_l[ei]
-            path_v = [jv, nb]
-            visited[ei] = True
-            cur = nb
-            prev_e = ei
-            while len(vert_edges[cur]) == 2:
-                e_a, nb_a, _ = vert_edges[cur][0]
-                e_b, nb_b, _ = vert_edges[cur][1]
-                nxt_e, nxt_v = (e_b, nb_b) if e_a == prev_e else (e_a, nb_a)
-                if visited[nxt_e]:
-                    break
-                visited[nxt_e] = True
-                path_v.append(nxt_v)
-                prev_e = nxt_e
-                cur = nxt_v
-            if not fwd:
-                path_v.reverse()
-            pv_arr = np.array(path_v, dtype=np.int64)
-            pts = np.stack([pv_arr % stride, pv_arr // stride], axis=1).astype(np.float64)
-            chains.append({
-                "pts": pts, "lo": lo, "hi": hi, "closed": False,
-                "v_start": path_v[0], "v_end": path_v[-1],
-            })
-
-    for ei in range(n_edges):
-        if visited[ei]:
-            continue
-        lo = l_lo_l[ei]
-        hi = l_hi_l[ei]
-        start_v = u0_l[ei]
-        nb = u1_l[ei]
+    def trace_chain(start_v, ei, nb, fwd, closed):
+        lo, hi = l_lo_l[ei], l_hi_l[ei]
         path_v = [start_v, nb]
         visited[ei] = True
-        cur = nb
-        prev_e = ei
-        while cur != start_v:
+        cur, prev_e = nb, ei
+        while (cur != start_v) if closed else (len(vert_edges[cur]) == 2):
             e_a, nb_a, _ = vert_edges[cur][0]
             e_b, nb_b, _ = vert_edges[cur][1]
             nxt_e, nxt_v = (e_b, nb_b) if e_a == prev_e else (e_a, nb_a)
@@ -283,14 +259,24 @@ def extract_planar_graph(lmap):
                 break
             visited[nxt_e] = True
             path_v.append(nxt_v)
-            prev_e = nxt_e
-            cur = nxt_v
+            prev_e, cur = nxt_e, nxt_v
+        if not closed and not fwd:
+            path_v.reverse()
         pv_arr = np.array(path_v, dtype=np.int64)
         pts = np.stack([pv_arr % stride, pv_arr // stride], axis=1).astype(np.float64)
         chains.append({
-            "pts": pts, "lo": lo, "hi": hi, "closed": True,
-            "v_start": start_v, "v_end": start_v,
+            "pts": pts, "lo": lo, "hi": hi, "closed": closed,
+            "v_start": path_v[0], "v_end": start_v if closed else path_v[-1],
         })
+
+    for jv in (v for v, elist in vert_edges.items() if len(elist) != 2):
+        for ei, nb, fwd in vert_edges[jv]:
+            if not visited[ei]:
+                trace_chain(jv, ei, nb, fwd, False)
+
+    for ei in range(n_edges):
+        if not visited[ei]:
+            trace_chain(u0_l[ei], ei, u1_l[ei], True, True)
 
     return chains, stride
 
@@ -301,35 +287,49 @@ def _taubin_pass(pts, pts0, closed, n_iter, lam=0.45, mu=-0.47, max_disp=0.75):
         p0 = pts0[:-1]
         if len(p) >= 4:
             for _ in range(n_iter):
-                avg = 0.5 * (np.roll(p, 1, axis=0) + np.roll(p, -1, axis=0))
-                p = p + lam * (avg - p)
-                avg = 0.5 * (np.roll(p, 1, axis=0) + np.roll(p, -1, axis=0))
-                p = p + mu * (avg - p)
+                for factor in (lam, mu):
+                    avg = 0.5 * (np.roll(p, 1, axis=0) + np.roll(p, -1, axis=0))
+                    p = p + factor * (avg - p)
             delta = p - p0
             dlen = np.linalg.norm(delta, axis=1, keepdims=True)
             p = np.where(dlen > max_disp, p0 + delta * (max_disp / np.maximum(dlen, 1e-6)), p)
         return np.vstack([p, p[0:1]])
+    if len(pts) < 4:
+        return pts
+    p = pts.copy()
+    for _ in range(n_iter):
+        for factor in (lam, mu):
+            avg = 0.5 * (p[:-2] + p[2:])
+            p[1:-1] = p[1:-1] + factor * (avg - p[1:-1])
+    delta = p[1:-1] - pts0[1:-1]
+    dlen = np.linalg.norm(delta, axis=1, keepdims=True)
+    p[1:-1] = np.where(dlen > max_disp, pts0[1:-1] + delta * (max_disp / np.maximum(dlen, 1e-6)), p[1:-1])
+    return p
+
+
+def _circular_gaussian_blur(arr, sigma, closed):
+    """Gaussian blur along axis 0; wrap-pads closed loops to avoid vertex-0 kinks."""
+    if not closed:
+        return cv2.GaussianBlur(arr, (1, 0), sigma)
+    p = arr[:-1]
+    m = len(p)
+    if m < 3:
+        return arr.copy()
+    pad = max(1, int(math.ceil(3.0 * sigma)))
+    idx = np.arange(-pad, m + pad)
+    wrapped = np.take(p, idx, axis=0, mode="wrap").astype(np.float64)
+    if wrapped.ndim == 1:
+        blurred = cv2.GaussianBlur(wrapped[:, None], (1, 0), sigma)[pad:pad + m, 0]
     else:
-        if len(pts) < 4:
-            return pts
-        p = pts.copy()
-        for _ in range(n_iter):
-            avg = 0.5 * (p[:-2] + p[2:])
-            p[1:-1] = p[1:-1] + lam * (avg - p[1:-1])
-            avg = 0.5 * (p[:-2] + p[2:])
-            p[1:-1] = p[1:-1] + mu * (avg - p[1:-1])
-        delta = p[1:-1] - pts0[1:-1]
-        dlen = np.linalg.norm(delta, axis=1, keepdims=True)
-        p[1:-1] = np.where(dlen > max_disp, pts0[1:-1] + delta * (max_disp / np.maximum(dlen, 1e-6)), p[1:-1])
-        return p
+        blurred = cv2.GaussianBlur(wrapped, (1, 0), sigma)[pad:pad + m]
+    return np.concatenate([blurred, blurred[0:1]], axis=0)
 
 
 def _bilinear_sample(img, xs, ys):
     H, W = img.shape[:2]
     x = np.clip(xs, 0.0, W - 1.001)
     y = np.clip(ys, 0.0, H - 1.001)
-    ix = x.astype(np.int32)
-    iy = y.astype(np.int32)
+    ix, iy = x.astype(np.int32), y.astype(np.int32)
     fx = (x - ix)[..., None] if img.ndim == 3 else (x - ix)
     fy = (y - iy)[..., None] if img.ndim == 3 else (y - iy)
     return (
@@ -340,65 +340,66 @@ def _bilinear_sample(img, xs, ys):
     )
 
 
+def _find_crossing_shift(vals, thresh, min_slope, offs):
+    """Vectorized subpixel 50%-crossing shift along normal samples."""
+    v = vals - thresh
+    shift = np.zeros(len(v), dtype=np.float64)
+    for k in range(len(offs) - 1):
+        s0, s1 = offs[k], offs[k + 1]
+        v0, v1 = v[:, k], v[:, k + 1]
+        cross = (v0 <= 0.0) & (v1 >= 0.0) & ((v1 - v0) > min_slope)
+        cand = s0 + (-v0 / np.maximum(v1 - v0, 1e-6)) * (s1 - s0)
+        better = cross & ((shift == 0.0) | (np.abs(cand) < np.abs(shift)))
+        shift = np.where(better, cand, shift)
+    return shift
+
+
+def _chain_normals(pts, closed):
+    p = pts[:-1] if closed else pts[1:-1]
+    tang = (np.roll(p, -1, axis=0) - np.roll(p, 1, axis=0)) if closed else (pts[2:] - pts[:-2])
+    tlen = np.hypot(tang[:, 0], tang[:, 1])
+    nx = np.where(tlen > 1e-6, -tang[:, 1] / np.maximum(tlen, 1e-6), 0.0)
+    ny = np.where(tlen > 1e-6, tang[:, 0] / np.maximum(tlen, 1e-6), 0.0)
+    return p, nx, ny
+
+
 def detect_corners(pts, closed=False, win=7, angle_deg=42.0):
-    n = len(pts)
+    def _angle_deg(v1, v2):
+        n1, n2 = np.linalg.norm(v1, axis=1), np.linalg.norm(v2, axis=1)
+        cos_a = np.clip((v1 * v2).sum(axis=1) / np.maximum(n1 * n2, 1e-9), -1.0, 1.0)
+        return np.degrees(np.arccos(cos_a))
+
     if closed:
         p = pts[:-1]
         m = len(p)
         if m < 12:
             return []
         w = min(win, max(3, m // 6))
-        v_prev = p - np.roll(p, w, axis=0)
-        v_next = np.roll(p, -w, axis=0) - p
-        n1 = np.linalg.norm(v_prev, axis=1)
-        n2 = np.linalg.norm(v_next, axis=1)
-        cos_a = np.clip((v_prev * v_next).sum(axis=1) / np.maximum(n1 * n2, 1e-9), -1.0, 1.0)
-        ang = np.degrees(np.arccos(cos_a))
         w2 = max(2, w // 2)
-        vp2 = p - np.roll(p, w2, axis=0)
-        vn2 = np.roll(p, -w2, axis=0) - p
-        c2 = np.clip((vp2 * vn2).sum(axis=1) / np.maximum(np.linalg.norm(vp2, axis=1) * np.linalg.norm(vn2, axis=1), 1e-9), -1.0, 1.0)
-        score = np.minimum(ang, np.degrees(np.arccos(c2)) * 1.1)
-        corners = []
-        for i in range(m):
-            if score[i] >= angle_deg:
-                nbrs = [score[(i + d) % m] for d in range(-w, w + 1) if d != 0]
-                if score[i] >= max(nbrs):
-                    corners.append(i)
-        return corners
-    else:
-        if n < 12:
-            return []
-        w = min(win, max(3, (n - 2) // 4))
-        v_prev = pts[w:-w] - pts[:-2 * w]
-        v_next = pts[2 * w:] - pts[w:-w]
-        n1 = np.linalg.norm(v_prev, axis=1)
-        n2 = np.linalg.norm(v_next, axis=1)
-        cos_a = np.clip((v_prev * v_next).sum(axis=1) / np.maximum(n1 * n2, 1e-9), -1.0, 1.0)
-        ang = np.degrees(np.arccos(cos_a))
-        w2 = max(2, w // 2)
-        vp2 = pts[w:-w] - pts[w - w2:-w - w2]
-        vn2 = pts[w + w2:n - w + w2] - pts[w:-w]
-        c2 = np.clip((vp2 * vn2).sum(axis=1) / np.maximum(np.linalg.norm(vp2, axis=1) * np.linalg.norm(vn2, axis=1), 1e-9), -1.0, 1.0)
-        score = np.minimum(ang, np.degrees(np.arccos(c2)) * 1.1)
-        corners = []
-        for k in range(len(score)):
-            if score[k] >= angle_deg:
-                lo = max(0, k - w)
-                hi = min(len(score), k + w + 1)
-                if score[k] >= score[lo:hi].max():
-                    corners.append(k + w)
-        return corners
+        ang = _angle_deg(p - np.roll(p, w, axis=0), np.roll(p, -w, axis=0) - p)
+        ang2 = _angle_deg(p - np.roll(p, w2, axis=0), np.roll(p, -w2, axis=0) - p)
+        score = np.minimum(ang, ang2 * 1.1)
+        padded = np.pad(score, w, mode="wrap")
+        local_max = np.lib.stride_tricks.sliding_window_view(padded, 2 * w + 1).max(axis=1)
+        return np.flatnonzero((score >= angle_deg) & (score >= local_max)).tolist()
+
+    n = len(pts)
+    if n < 12:
+        return []
+    w = min(win, max(3, (n - 2) // 4))
+    w2 = max(2, w // 2)
+    ang = _angle_deg(pts[w:-w] - pts[:-2 * w], pts[2 * w:] - pts[w:-w])
+    ang2 = _angle_deg(pts[w:-w] - pts[w - w2:-w - w2], pts[w + w2:n - w + w2] - pts[w:-w])
+    score = np.minimum(ang, ang2 * 1.1)
+    padded = np.pad(score, w, mode="constant", constant_values=-np.inf)
+    local_max = np.lib.stride_tricks.sliding_window_view(padded, 2 * w + 1).max(axis=1)
+    return (np.flatnonzero((score >= angle_deg) & (score >= local_max)) + w).tolist()
 
 
 def chord_params(pts):
     diffs = np.diff(pts, axis=0)
-    lens = np.hypot(diffs[:, 0], diffs[:, 1])
-    u = np.concatenate([[0.0], np.cumsum(lens)])
-    tot = u[-1]
-    if tot < 1e-9:
-        return np.linspace(0.0, 1.0, len(pts))
-    return u / tot
+    u = np.concatenate([[0.0], np.cumsum(np.hypot(diffs[:, 0], diffs[:, 1]))])
+    return np.linspace(0.0, 1.0, len(pts)) if u[-1] < 1e-9 else u / u[-1]
 
 
 def eval_cubic(p0, c1, c2, p3, u):
@@ -423,6 +424,29 @@ def eval_cubic_d1(p0, c1, c2, p3, u):
 def eval_cubic_d2(p0, c1, c2, p3, u):
     om = 1.0 - u
     return (6.0 * om)[:, None] * (c2 - 2.0 * c1 + p0) + (6.0 * u)[:, None] * (p3 - 2.0 * c2 + c1)
+
+
+def _refine_cubic_u(pts, p0, c1, c2, p3, u):
+    pred = eval_cubic(p0, c1, c2, p3, u)
+    d1 = eval_cubic_d1(p0, c1, c2, p3, u)
+    d2 = eval_cubic_d2(p0, c1, c2, p3, u)
+    diff = pred - pts
+    num = (diff * d1).sum(axis=1)
+    den = (d1 * d1).sum(axis=1) + (diff * d2).sum(axis=1)
+    u = np.clip(u - np.where(np.abs(den) > 1e-9, num / den, 0.0), 0.0, 1.0)
+    u[0], u[-1] = 0.0, 1.0
+    return u
+
+
+def _valid_cubic_handles(c1, c2, p0, p3, bx0, by0, bx1, by1, pad_b, max_h):
+    return (
+        math.hypot(c1[0] - p0[0], c1[1] - p0[1]) <= max_h
+        and math.hypot(c2[0] - p3[0], c2[1] - p3[1]) <= max_h
+        and bx0 - pad_b <= c1[0] <= bx1 + pad_b
+        and by0 - pad_b <= c1[1] <= by1 + pad_b
+        and bx0 - pad_b <= c2[0] <= bx1 + pad_b
+        and by0 - pad_b <= c2[1] <= by1 + pad_b
+    )
 
 
 def try_fit_line(pts, tol):
@@ -453,7 +477,10 @@ def try_fit_quad(pts, tol):
             return None
         rhs = pts - (om * om)[:, None] * p0 - (u * u)[:, None] * p2
         c = (w[:, None] * rhs).sum(axis=0) / denom
-        if chord > 1.0 and (math.hypot(c[0] - p0[0], c[1] - p0[1]) > 1.8 * chord or math.hypot(c[0] - p2[0], c[1] - p2[1]) > 1.8 * chord):
+        if chord > 1.0 and (
+            math.hypot(c[0] - p0[0], c[1] - p0[1]) > 1.8 * chord
+            or math.hypot(c[0] - p2[0], c[1] - p2[1]) > 1.8 * chord
+        ):
             return None
         q = (om * om)[:, None] * p0 + w[:, None] * c + (u * u)[:, None] * p2
         err = np.linalg.norm(pts - q, axis=1).max()
@@ -473,28 +500,7 @@ def try_fit_quad(pts, tol):
 
 def _unit_tangent(v):
     n = math.hypot(float(v[0]), float(v[1]))
-    if n < 1e-9:
-        return None
-    return np.array([v[0] / n, v[1] / n], dtype=np.float64)
-
-
-def _endpoint_tangents(pts):
-    n = len(pts)
-    w = min(5, max(1, n // 5))
-    # Weighted chord tangent for noise-resistant G1 endpoint directions
-    acc_l = np.zeros(2, dtype=np.float64)
-    acc_r = np.zeros(2, dtype=np.float64)
-    for k in range(1, w + 1):
-        wt = (w + 1 - k) / float(k)
-        acc_l += wt * (pts[k] - pts[0])
-        acc_r += wt * (pts[n - 1 - k] - pts[n - 1])
-    tL = _unit_tangent(acc_l)
-    if tL is None:
-        tL = _unit_tangent(pts[1] - pts[0])
-    tR = _unit_tangent(acc_r)
-    if tR is None:
-        tR = _unit_tangent(pts[-2] - pts[-1])
-    return tL, tR
+    return np.array([v[0] / n, v[1] / n], dtype=np.float64) if n >= 1e-9 else None
 
 
 def _center_tangent(pts, idx):
@@ -502,9 +508,7 @@ def _center_tangent(pts, idx):
     w = min(4, idx, n - 1 - idx)
     if w <= 0:
         return _unit_tangent(pts[min(n - 1, idx + 1)] - pts[max(0, idx - 1)])
-    v1 = pts[idx] - pts[idx - w]
-    v2 = pts[idx + w] - pts[idx]
-    t = _unit_tangent(v1 + v2)
+    t = _unit_tangent((pts[idx] - pts[idx - w]) + (pts[idx + w] - pts[idx]))
     return t if t is not None else _unit_tangent(pts[idx + 1] - pts[idx - 1])
 
 
@@ -513,14 +517,11 @@ def _try_fit_quad_g1(pts, tol, tL, tR, min_cos=0.955):
     if q is None:
         return None
     c = q[1]
-    if tL is not None:
-        u1 = _unit_tangent(c - pts[0])
-        if u1 is None or float(u1[0] * tL[0] + u1[1] * tL[1]) < min_cos:
-            return None
-    if tR is not None:
-        u2 = _unit_tangent(c - pts[-1])
-        if u2 is None or float(u2[0] * tR[0] + u2[1] * tR[1]) < min_cos:
-            return None
+    for pt, tangent in ((pts[0], tL), (pts[-1], tR)):
+        if tangent is not None:
+            u = _unit_tangent(c - pt)
+            if u is None or float(u[0] * tangent[0] + u[1] * tangent[1]) < min_cos:
+                return None
     return q
 
 
@@ -566,46 +567,32 @@ def fit_cubic_g1_spans(pts, tol, i0=0, tL=None, tR=None, depth=0):
 
     def solve_cubic(u_vec):
         om = 1.0 - u_vec
-        b0 = om ** 3
-        b1 = 3.0 * (om ** 2) * u_vec
-        b2 = 3.0 * om * (u_vec ** 2)
-        b3 = u_vec ** 3
-        s11 = float((b1 * b1).sum())
-        s12 = float((b1 * b2).sum())
-        s22 = float((b2 * b2).sum())
+        b0, b1, b2, b3 = om ** 3, 3.0 * (om ** 2) * u_vec, 3.0 * om * (u_vec ** 2), u_vec ** 3
+        s11, s12, s22 = float((b1 * b1).sum()), float((b1 * b2).sum()), float((b2 * b2).sum())
 
         if tL is None and tR is None:
             det = s11 * s22 - s12 * s12
             if det < 1e-9:
                 return None, None, 1e9, n // 2
             R = pts - b0[:, None] * p0 - b3[:, None] * p3
-            r1 = (b1[:, None] * R).sum(axis=0)
-            r2 = (b2[:, None] * R).sum(axis=0)
+            r1, r2 = (b1[:, None] * R).sum(axis=0), (b2[:, None] * R).sum(axis=0)
             c1 = (s22 * r1 - s12 * r2) / det
             c2 = (s11 * r2 - s12 * r1) / det
         elif tL is not None and tR is None:
-            if s22 < 1e-9:
+            if s22 < 1e-9 or (denom := s11 - (s12 * s12) / s22) < 1e-9:
                 return None, None, 1e9, n // 2
             R = pts - (b0 + b1)[:, None] * p0 - b3[:, None] * p3
-            r1 = (b1[:, None] * R).sum(axis=0)
-            r2 = (b2[:, None] * R).sum(axis=0)
-            denom = s11 - (s12 * s12) / s22
-            if denom < 1e-9:
-                return None, None, 1e9, n // 2
+            r1, r2 = (b1[:, None] * R).sum(axis=0), (b2[:, None] * R).sum(axis=0)
             rhs = r1 - (s12 / s22) * r2
             a1 = float(rhs[0] * tL[0] + rhs[1] * tL[1]) / denom
             a1 = min(max(a1, seg_eps), max_h) if a1 > 0.0 else max(chord / 3.0, 0.25)
             c1 = p0 + a1 * tL
             c2 = (r2 - a1 * s12 * tL) / s22
         elif tL is None and tR is not None:
-            if s11 < 1e-9:
+            if s11 < 1e-9 or (denom := s22 - (s12 * s12) / s11) < 1e-9:
                 return None, None, 1e9, n // 2
             R = pts - b0[:, None] * p0 - (b2 + b3)[:, None] * p3
-            r1 = (b1[:, None] * R).sum(axis=0)
-            r2 = (b2[:, None] * R).sum(axis=0)
-            denom = s22 - (s12 * s12) / s11
-            if denom < 1e-9:
-                return None, None, 1e9, n // 2
+            r1, r2 = (b1[:, None] * R).sum(axis=0), (b2[:, None] * R).sum(axis=0)
             rhs = r2 - (s12 / s11) * r1
             a2 = float(rhs[0] * tR[0] + rhs[1] * tR[1]) / denom
             a2 = min(max(a2, seg_eps), max_h) if a2 > 0.0 else max(chord / 3.0, 0.25)
@@ -619,29 +606,20 @@ def fit_cubic_g1_spans(pts, tol, i0=0, tL=None, tR=None, depth=0):
             c00 = float((A1x * A1x + A1y * A1y).sum())
             c01 = float((A1x * A2x + A1y * A2y).sum())
             c11 = float((A2x * A2x + A2y * A2y).sum())
-            x0 = float((Rx * A1x + Ry * A1y).sum())
-            x1 = float((Rx * A2x + Ry * A2y).sum())
+            x0, x1 = float((Rx * A1x + Ry * A1y).sum()), float((Rx * A2x + Ry * A2y).sum())
             det = c00 * c11 - c01 * c01
             a1 = (c11 * x0 - c01 * x1) / det if abs(det) > 1e-9 else -1.0
             a2 = (c00 * x1 - c01 * x0) / det if abs(det) > 1e-9 else -1.0
             if a1 < seg_eps or a2 < seg_eps or a1 > max_h or a2 > max_h:
                 if a1 > 0.0 and a2 > 0.0:
-                    a1 = min(max(a1, seg_eps), max_h)
-                    a2 = min(max(a2, seg_eps), max_h)
+                    a1, a2 = min(max(a1, seg_eps), max_h), min(max(a2, seg_eps), max_h)
                 else:
                     a1 = a2 = max(chord / 3.0, 0.25)
-            c1 = p0 + a1 * tL
-            c2 = p3 + a2 * tR
+            c1, c2 = p0 + a1 * tL, p3 + a2 * tR
 
-        if (
-            math.hypot(c1[0] - p0[0], c1[1] - p0[1]) > max_h
-            or math.hypot(c2[0] - p3[0], c2[1] - p3[1]) > max_h
-            or not (bx0 - pad_b <= c1[0] <= bx1 + pad_b and by0 - pad_b <= c1[1] <= by1 + pad_b)
-            or not (bx0 - pad_b <= c2[0] <= bx1 + pad_b and by0 - pad_b <= c2[1] <= by1 + pad_b)
-        ):
+        if not _valid_cubic_handles(c1, c2, p0, p3, bx0, by0, bx1, by1, pad_b, max_h):
             return None, None, 1e9, n // 2
-        pred = eval_cubic(p0, c1, c2, p3, u_vec)
-        errs = np.linalg.norm(pts - pred, axis=1)
+        errs = np.linalg.norm(pts - eval_cubic(p0, c1, c2, p3, u_vec), axis=1)
         idx = int(errs.argmax())
         return c1, c2, float(errs[idx]), idx
 
@@ -651,14 +629,7 @@ def fit_cubic_g1_spans(pts, tol, i0=0, tL=None, tR=None, depth=0):
 
     if c1 is not None and max_err < 5.5 * tol:
         for _ in range(4):
-            pred = eval_cubic(p0, c1, c2, p3, u)
-            d1 = eval_cubic_d1(p0, c1, c2, p3, u)
-            d2 = eval_cubic_d2(p0, c1, c2, p3, u)
-            diff = pred - pts
-            num = (diff * d1).sum(axis=1)
-            den = (d1 * d1).sum(axis=1) + (diff * d2).sum(axis=1)
-            u = np.clip(u - np.where(np.abs(den) > 1e-9, num / den, 0.0), 0.0, 1.0)
-            u[0], u[-1] = 0.0, 1.0
+            u = _refine_cubic_u(pts, p0, c1, c2, p3, u)
             nc1, nc2, nerr, nidx = solve_cubic(u)
             if nc1 is None:
                 break
@@ -675,32 +646,23 @@ def fit_cubic_g1_spans(pts, tol, i0=0, tL=None, tR=None, depth=0):
     if c1 is None or split_idx < margin or split_idx > n - 1 - margin:
         split_idx = n // 2
     tM = _center_tangent(pts, split_idx)
-    tM_neg = (-tM) if tM is not None else None
     return (
-        fit_cubic_g1_spans(pts[:split_idx + 1], tol, i0, tL, tM_neg, depth + 1)
+        fit_cubic_g1_spans(pts[:split_idx + 1], tol, i0, tL, (-tM) if tM is not None else None, depth + 1)
         + fit_cubic_g1_spans(pts[split_idx:], tol, i0 + split_idx, tM, tR, depth + 1)
     )
 
 
-def fit_cubic_g1(pts, tol, tL=None, tR=None, depth=0):
-    return [seg for seg, _, _ in fit_cubic_g1_spans(pts, tol, 0, tL, tR, depth)]
-
-
 def _fit_single_exact(sub, tol):
     """Fit 1 optimal L/Q/C directly against true polyline sub with zero cumulative drift."""
-    cand = try_fit_line(sub, tol)
-    if cand is not None:
-        return cand
-    cand = try_fit_quad(sub, tol)
-    if cand is not None:
-        return cand
-    # Free cubic + 3 Newton-Raphson iterations
+    for fitter in (try_fit_line, try_fit_quad):
+        cand = fitter(sub, tol)
+        if cand is not None:
+            return cand
     p0, p3 = sub[0], sub[-1]
     chord = math.hypot(p3[0] - p0[0], p3[1] - p0[1])
     bx0, by0 = sub[:, 0].min(), sub[:, 1].min()
     bx1, by1 = sub[:, 0].max(), sub[:, 1].max()
-    pad_b = max(chord * 0.32, 2.5)
-    max_h = max(chord * 1.15, 3.0)
+    pad_b, max_h = max(chord * 0.32, 2.5), max(chord * 1.15, 3.0)
     u = chord_params(sub)
     for it in range(4):
         om = 1.0 - u
@@ -711,28 +673,15 @@ def _fit_single_exact(sub, tol):
             return None
         R = sub - b0[:, None] * p0 - b3[:, None] * p3
         r1, r2 = (b1[:, None] * R).sum(axis=0), (b2[:, None] * R).sum(axis=0)
-        c1 = (s22 * r1 - s12 * r2) / det
-        c2 = (s11 * r2 - s12 * r1) / det
-        if (
-            math.hypot(c1[0] - p0[0], c1[1] - p0[1]) > max_h
-            or math.hypot(c2[0] - p3[0], c2[1] - p3[1]) > max_h
-            or not (bx0 - pad_b <= c1[0] <= bx1 + pad_b and by0 - pad_b <= c1[1] <= by1 + pad_b)
-            or not (bx0 - pad_b <= c2[0] <= bx1 + pad_b and by0 - pad_b <= c2[1] <= by1 + pad_b)
-        ):
+        c1, c2 = (s22 * r1 - s12 * r2) / det, (s11 * r2 - s12 * r1) / det
+        if not _valid_cubic_handles(c1, c2, p0, p3, bx0, by0, bx1, by1, pad_b, max_h):
             return None
-        pred = eval_cubic(p0, c1, c2, p3, u)
-        err = float(np.linalg.norm(sub - pred, axis=1).max())
+        err = float(np.linalg.norm(sub - eval_cubic(p0, c1, c2, p3, u), axis=1).max())
         if err <= tol:
             return ("C", c1, c2, p3)
         if it == 3 or err > 3.5 * tol:
             return None
-        d1 = eval_cubic_d1(p0, c1, c2, p3, u)
-        d2 = eval_cubic_d2(p0, c1, c2, p3, u)
-        diff = pred - sub
-        num = (diff * d1).sum(axis=1)
-        den = (d1 * d1).sum(axis=1) + (diff * d2).sum(axis=1)
-        u = np.clip(u - np.where(np.abs(den) > 1e-9, num / den, 0.0), 0.0, 1.0)
-        u[0], u[-1] = 0.0, 1.0
+        u = _refine_cubic_u(sub, p0, c1, c2, p3, u)
     return None
 
 
@@ -740,30 +689,27 @@ def merge_exact_spans(pts, spans, tol, corner_set=None, closed=False, max_passes
     """Merge adjacent segments directly against original polyline pts (ZERO cumulative drift!)."""
     if len(spans) < 2:
         return spans
-    if corner_set is None:
-        corner_set = set()
+    corner_set = corner_set or set()
     cur = list(spans)
     for _ in range(max_passes):
         if len(cur) < 2:
             break
-        nxt = []
-        i = 0
-        changed = False
+        nxt, i, changed = [], 0, False
         while i < len(cur):
             if i + 1 < len(cur):
                 s1, a1, b1 = cur[i]
                 s2, a2, b2 = cur[i + 1]
                 if b1 == a2 and b2 > a1 and (b1 not in corner_set):
                     p0, p1, p2 = pts[a1], pts[b1], pts[b2]
-                    c1_len = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
-                    c2_len = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
-                    is_micro_stub = (s1[0] == "L" and c1_len < 1.9) or (s2[0] == "L" and c2_len < 1.9)
-                    allow = is_micro_stub
+                    is_micro = (
+                        (s1[0] == "L" and math.hypot(p1[0] - p0[0], p1[1] - p0[1]) < 1.9)
+                        or (s2[0] == "L" and math.hypot(p2[0] - p1[0], p2[1] - p1[1]) < 1.9)
+                    )
+                    allow = is_micro
                     if not allow:
                         _, t_out = _seg_tangents(p0, s1)
                         t_in, _ = _seg_tangents(p1, s2)
-                        if t_out is not None and t_in is not None and float(t_out[0] * t_in[0] + t_out[1] * t_in[1]) >= 0.80:
-                            allow = True
+                        allow = t_out is not None and t_in is not None and float(t_out[0] * t_in[0] + t_out[1] * t_in[1]) >= 0.80
                     if allow:
                         cand = _fit_single_exact(pts[a1:b2 + 1], tol)
                         if cand is not None:
@@ -774,55 +720,20 @@ def merge_exact_spans(pts, spans, tol, corner_set=None, closed=False, max_passes
             nxt.append(cur[i])
             i += 1
         cur = nxt
-        # Closed-loop wrap-around merge between last and first segment if no corner at 0
         if closed and len(cur) >= 3 and (0 not in corner_set):
             s_last, al, bl = cur[-1]
             s_first, af, bf = cur[0]
             if af == 0 and bl == len(pts) - 1 and bf < al:
-                sub_wrap = np.vstack([pts[al:bl + 1], pts[1:bf + 1]])
                 _, t_out = _seg_tangents(pts[al], s_last)
                 t_in, _ = _seg_tangents(pts[0], s_first)
                 if t_out is not None and t_in is not None and float(t_out[0] * t_in[0] + t_out[1] * t_in[1]) >= 0.82:
-                    cand = _fit_single_exact(sub_wrap, tol)
+                    cand = _fit_single_exact(np.vstack([pts[al:bl + 1], pts[1:bf + 1]]), tol)
                     if cand is not None:
-                        # cand runs pts[al] -> pts[bf]; cur[1] starts at pts[bf]
                         cur = cur[1:-1] + [(cand, al, bf)]
                         changed = True
         if not changed:
             break
     return cur
-
-
-def fit_cubic_free_single(pts, tol):
-    p0, p3 = pts[0], pts[-1]
-    chord = math.hypot(p3[0] - p0[0], p3[1] - p0[1])
-    bx0, by0 = pts[:, 0].min(), pts[:, 1].min()
-    bx1, by1 = pts[:, 0].max(), pts[:, 1].max()
-    pad_b = max(chord * 0.30, 2.0)
-    u = chord_params(pts)
-    om = 1.0 - u
-    b0, b1, b2, b3 = om ** 3, 3.0 * (om ** 2) * u, 3.0 * om * (u ** 2), u ** 3
-    R = pts - b0[:, None] * p0 - b3[:, None] * p3
-    a11, a12, a22 = float((b1 * b1).sum()), float((b1 * b2).sum()), float((b2 * b2).sum())
-    det = a11 * a22 - a12 * a12
-    if det < 1e-9:
-        return None
-    rhs1 = (b1[:, None] * R).sum(axis=0)
-    rhs2 = (b2[:, None] * R).sum(axis=0)
-    c1 = (a22 * rhs1 - a12 * rhs2) / det
-    c2 = (a11 * rhs2 - a12 * rhs1) / det
-    max_h = max(chord * 1.15, 3.0)
-    if (
-        math.hypot(c1[0] - p0[0], c1[1] - p0[1]) > max_h
-        or math.hypot(c2[0] - p3[0], c2[1] - p3[1]) > max_h
-        or not (bx0 - pad_b <= c1[0] <= bx1 + pad_b and by0 - pad_b <= c1[1] <= by1 + pad_b)
-        or not (bx0 - pad_b <= c2[0] <= bx1 + pad_b and by0 - pad_b <= c2[1] <= by1 + pad_b)
-    ):
-        return None
-    pred = eval_cubic(p0, c1, c2, p3, u)
-    if float(np.linalg.norm(pts - pred, axis=1).max()) <= tol:
-        return ("C", c1, c2, p3)
-    return None
 
 
 def fair_polyline_corners(pts, closed=False, corner_angle=48.0, corner_win=7, n_iter=20, max_dev=0.55):
@@ -836,7 +747,7 @@ def fair_polyline_corners(pts, closed=False, corner_angle=48.0, corner_win=7, n_
         m = len(p)
         corners = detect_corners(pts, closed=True, win=corner_win, angle_deg=corner_angle)
         if not corners:
-            return _taubin_pass(pts0, pts0, closed=True, n_iter=n_iter, lam=0.45, mu=-0.47, max_disp=max_dev)
+            return _taubin_pass(pts0, pts0, closed=True, n_iter=n_iter, max_disp=max_dev)
         corners = sorted(set(corners))
         c0 = corners[0]
         p_rot = np.roll(p, -c0, axis=0)
@@ -845,35 +756,29 @@ def fair_polyline_corners(pts, closed=False, corner_angle=48.0, corner_win=7, n_
         out = p_rot.copy()
         for k in range(len(rel_c) - 1):
             a, b = rel_c[k], rel_c[k + 1]
-            span = b - a + 1
-            if span >= 8:
+            if b - a + 1 >= 8:
                 sub = p_rot[a:b + 1]
-                out[a:b + 1] = _taubin_pass(sub, sub, closed=False, n_iter=n_iter, lam=0.45, mu=-0.47, max_disp=max_dev)
+                out[a:b + 1] = _taubin_pass(sub, sub, closed=False, n_iter=n_iter, max_disp=max_dev)
         p_unrot = np.roll(out[:-1], c0, axis=0)
         return np.vstack([p_unrot, p_unrot[0:1]])
-    else:
-        corners = detect_corners(pts, closed=False, win=corner_win, angle_deg=corner_angle)
-        splits = [0] + sorted(set(corners)) + [n - 1]
-        out = pts0.copy()
-        for k in range(len(splits) - 1):
-            a, b = splits[k], splits[k + 1]
-            span = b - a + 1
-            if span >= 8:
-                sub = pts0[a:b + 1]
-                out[a:b + 1] = _taubin_pass(sub, sub, closed=False, n_iter=n_iter, lam=0.45, mu=-0.47, max_disp=max_dev)
-        return out
+
+    corners = detect_corners(pts, closed=False, win=corner_win, angle_deg=corner_angle)
+    splits = [0] + sorted(set(corners)) + [n - 1]
+    out = pts0.copy()
+    for k in range(len(splits) - 1):
+        a, b = splits[k], splits[k + 1]
+        if b - a + 1 >= 8:
+            sub = pts0[a:b + 1]
+            out[a:b + 1] = _taubin_pass(sub, sub, closed=False, n_iter=n_iter, max_disp=max_dev)
+    return out
 
 
-def _sample_seg(p0, seg, k=8):
-    t = np.linspace(0.0, 1.0, k)
-    typ = seg[0]
-    if typ == "L":
-        return (1.0 - t)[:, None] * p0 + t[:, None] * seg[1]
-    elif typ == "Q":
-        om = 1.0 - t
-        return (om * om)[:, None] * p0 + (2.0 * om * t)[:, None] * seg[1] + (t * t)[:, None] * seg[2]
-    else:
-        return eval_cubic(p0, seg[1], seg[2], seg[3], t)
+def _first_tangent(*vecs):
+    for v in vecs:
+        u = _unit_tangent(v)
+        if u is not None:
+            return u
+    return None
 
 
 def _seg_tangents(p0, seg):
@@ -881,71 +786,12 @@ def _seg_tangents(p0, seg):
     if typ == "L":
         u = _unit_tangent(seg[1] - p0)
         return u, u
-    elif typ == "Q":
-        u0 = _unit_tangent(seg[1] - p0)
-        if u0 is None:
-            u0 = _unit_tangent(seg[2] - p0)
-        u1 = _unit_tangent(seg[2] - seg[1])
-        if u1 is None:
-            u1 = _unit_tangent(seg[2] - p0)
-        return u0, u1
-    else:
-        u0 = _unit_tangent(seg[1] - p0)
-        if u0 is None:
-            u0 = _unit_tangent(seg[2] - p0)
-        if u0 is None:
-            u0 = _unit_tangent(seg[3] - p0)
-        u1 = _unit_tangent(seg[3] - seg[2])
-        if u1 is None:
-            u1 = _unit_tangent(seg[3] - seg[1])
-        if u1 is None:
-            u1 = _unit_tangent(seg[3] - p0)
-        return u0, u1
-
-
-def merge_smooth_segments(cycles, tol_merge=0.48, max_passes=3):
-    """Merge adjacent smooth L/Q/C segments into single sweeping Beziers without rounding corners."""
-    out_cycles = []
-    for start_pt, segs in cycles:
-        cur_start = np.asarray(start_pt, dtype=np.float64)
-        cur_segs = list(segs)
-        for _ in range(max_passes):
-            if len(cur_segs) < 2:
-                break
-            nxt_segs = []
-            p_cur = cur_start
-            i = 0
-            changed = False
-            while i < len(cur_segs):
-                if i + 1 < len(cur_segs):
-                    s1, s2 = cur_segs[i], cur_segs[i + 1]
-                    p1, p2 = s1[-1], s2[-1]
-                    _, t_out = _seg_tangents(p_cur, s1)
-                    t_in, _ = _seg_tangents(p1, s2)
-                    c1_len = math.hypot(p1[0] - p_cur[0], p1[1] - p_cur[1])
-                    c2_len = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
-                    cos_req = 0.65 if (c1_len < 2.2 or c2_len < 2.2) else 0.84
-                    if t_out is not None and t_in is not None and float(t_out[0] * t_in[0] + t_out[1] * t_in[1]) >= cos_req:
-                        pts = np.vstack([_sample_seg(p_cur, s1, 8), _sample_seg(p1, s2, 8)[1:]])
-                        cand = try_fit_line(pts, tol_merge)
-                        if cand is None:
-                            cand = try_fit_quad(pts, tol_merge)
-                        if cand is None:
-                            cand = fit_cubic_free_single(pts, tol_merge)
-                        if cand is not None:
-                            nxt_segs.append(cand)
-                            p_cur = p2
-                            i += 2
-                            changed = True
-                            continue
-                nxt_segs.append(cur_segs[i])
-                p_cur = cur_segs[i][-1]
-                i += 1
-            cur_segs = nxt_segs
-            if not changed:
-                break
-        out_cycles.append((cur_start, cur_segs))
-    return out_cycles
+    if typ == "Q":
+        return _first_tangent(seg[1] - p0, seg[2] - p0), _first_tangent(seg[2] - seg[1], seg[2] - p0)
+    return (
+        _first_tangent(seg[1] - p0, seg[2] - p0, seg[3] - p0),
+        _first_tangent(seg[3] - seg[2], seg[3] - seg[1], seg[3] - p0),
+    )
 
 
 def simplify_cycle_lines(cycles, tol_l=0.35):
@@ -955,16 +801,13 @@ def simplify_cycle_lines(cycles, tol_l=0.35):
         if len(segs) < 2:
             out_cycles.append((start_pt, segs))
             continue
-        merged = []
-        p_cur = start_pt
-        i = 0
+        merged, p_cur, i = [], start_pt, 0
         while i < len(segs):
             if segs[i][0] != "L":
                 merged.append(segs[i])
                 p_cur = segs[i][-1]
                 i += 1
                 continue
-            # Collect maximal run of L segments
             run_pts = [p_cur]
             while i < len(segs) and segs[i][0] == "L":
                 run_pts.append(segs[i][1])
@@ -973,13 +816,11 @@ def simplify_cycle_lines(cycles, tol_l=0.35):
             if len(run_pts) == 2:
                 merged.append(("L", run_pts[1]))
             else:
-                # Greedily collapse collinear L runs
                 k0 = 0
                 while k0 < len(run_pts) - 1:
                     best_k = k0 + 1
                     for k1 in range(len(run_pts) - 1, k0 + 1, -1):
-                        sub = np.array(run_pts[k0:k1 + 1], dtype=np.float64)
-                        if try_fit_line(sub, tol_l) is not None:
+                        if try_fit_line(np.array(run_pts[k0:k1 + 1], dtype=np.float64), tol_l) is not None:
                             best_k = k1
                             break
                     merged.append(("L", run_pts[best_k]))
@@ -998,8 +839,7 @@ def fit_chain_segments(pts, closed=False, tol=0.36, corner_angle=46.0, corner_wi
         corners = detect_corners(pts, closed=True, win=corner_win, angle_deg=corner_angle)
         smooth_loop = not corners
         if not corners:
-            i0 = int(np.argmin(p[:, 0]))
-            i1 = int(np.argmax(p[:, 0]))
+            i0, i1 = int(np.argmin(p[:, 0])), int(np.argmax(p[:, 0]))
             if i0 == i1:
                 i1 = (i0 + m // 2) % m
             corners = sorted([i0, i1])
@@ -1016,48 +856,39 @@ def fit_chain_segments(pts, closed=False, tol=0.36, corner_angle=46.0, corner_wi
             if len(sub) < 2:
                 continue
             if smooth_loop and m >= 8:
-                idx_s = a_i % m
-                idx_e = rel_c[k + 1] % m
                 w = min(4, max(1, m // 8))
+                idx_s, idx_e = a_i % m, rel_c[k + 1] % m
                 tL = _unit_tangent(p_rot[(idx_s + w) % m] - p_rot[(idx_s - w) % m])
                 tR_fwd = _unit_tangent(p_rot[(idx_e + w) % m] - p_rot[(idx_e - w) % m])
-                tR = (-tR_fwd) if tR_fwd is not None else None
-                spans.extend(fit_cubic_g1_spans(sub, tol, i0=a_i, tL=tL, tR=tR))
+                spans.extend(fit_cubic_g1_spans(sub, tol, i0=a_i, tL=tL, tR=(-tR_fwd if tR_fwd is not None else None)))
             else:
                 spans.extend(fit_cubic_g1_spans(sub, tol, i0=a_i))
         real_corners = set() if smooth_loop else set(rel_c[:-1])
         spans = merge_exact_spans(p_rot, spans, tol=tol * 1.06, corner_set=real_corners, closed=True, max_passes=4)
-        if not spans:
-            return [], p_rot[0]
-        return [seg for seg, _, _ in spans], p_rot[spans[0][1]]
-    else:
-        corners = detect_corners(pts, closed=False, win=corner_win, angle_deg=corner_angle)
-        splits = [0] + sorted(set(corners)) + [len(pts) - 1]
-        spans = []
-        for k in range(len(splits) - 1):
-            a_i = splits[k]
-            sub = pts[a_i:splits[k + 1] + 1]
-            if len(sub) < 2:
-                continue
+        return ([seg for seg, _, _ in spans], p_rot[spans[0][1]]) if spans else ([], p_rot[0])
+
+    corners = detect_corners(pts, closed=False, win=corner_win, angle_deg=corner_angle)
+    splits = [0] + sorted(set(corners)) + [len(pts) - 1]
+    spans = []
+    for k in range(len(splits) - 1):
+        a_i = splits[k]
+        sub = pts[a_i:splits[k + 1] + 1]
+        if len(sub) >= 2:
             spans.extend(fit_cubic_g1_spans(sub, tol, i0=a_i))
-        spans = merge_exact_spans(pts, spans, tol=tol * 1.06, corner_set=set(corners), closed=False, max_passes=4)
-        return [seg for seg, _, _ in spans], pts[0]
+    spans = merge_exact_spans(pts, spans, tol=tol * 1.06, corner_set=set(corners), closed=False, max_passes=4)
+    return [seg for seg, _, _ in spans], pts[0]
 
 
 def reverse_segments(segs, start_pt):
-    starts = [start_pt]
-    for s in segs:
-        starts.append(s[-1])
+    starts = [start_pt] + [s[-1] for s in segs]
     rev = []
     for i in range(len(segs) - 1, -1, -1):
-        s = segs[i]
-        p_prev = starts[i]
-        typ = s[0]
-        if typ == "L":
+        s, p_prev = segs[i], starts[i]
+        if s[0] == "L":
             rev.append(("L", p_prev))
-        elif typ == "Q":
+        elif s[0] == "Q":
             rev.append(("Q", s[1], p_prev))
-        elif typ == "C":
+        else:
             rev.append(("C", s[2], s[1], p_prev))
     return rev, starts[-1]
 
@@ -1066,12 +897,7 @@ def _join_nums(nums):
     out = [nums[0]]
     for s in nums[1:]:
         prev = out[-1]
-        if s.startswith("-"):
-            out.append(s)
-        elif s.startswith(".") and "." in prev:
-            out.append(s)
-        else:
-            out.append(" " + s)
+        out.append(s if s.startswith("-") or (s.startswith(".") and "." in prev) else " " + s)
     return "".join(out)
 
 
@@ -1080,38 +906,34 @@ def segments_to_svg_d(cycles, dec=1, close_cycles=True, units=1):
     for start_pt, segs in cycles:
         if not segs:
             continue
-        sx, sy = round(float(start_pt[0])*units, dec), round(float(start_pt[1])*units, dec)
+        sx, sy = round(float(start_pt[0]) * units, dec), round(float(start_pt[1]) * units, dec)
         out.append("M" + _join_nums([fmt(sx, dec), fmt(sy, dec)]))
         cx, cy = sx, sy
         last_cmd = ""
 
         def step_nums(pt):
             nonlocal cx, cy
-            nx, ny = round(float(pt[0])*units, dec), round(float(pt[1])*units, dec)
+            nx, ny = round(float(pt[0]) * units, dec), round(float(pt[1]) * units, dec)
             dx, dy = nx - cx, ny - cy
             cx, cy = nx, ny
             return [fmt(dx, dec), fmt(dy, dec)]
 
         def from_nums(pt, bx, by):
-            nx, ny = round(float(pt[0])*units, dec), round(float(pt[1])*units, dec)
+            nx, ny = round(float(pt[0]) * units, dec), round(float(pt[1]) * units, dec)
             return [fmt(nx - bx, dec), fmt(ny - by, dec)]
 
         for seg in segs:
             typ = seg[0]
             if typ == "L":
-                nx, ny = round(float(seg[1][0])*units, dec), round(float(seg[1][1])*units, dec)
+                nx, ny = round(float(seg[1][0]) * units, dec), round(float(seg[1][1]) * units, dec)
                 if nx == cx and ny == cy:
                     continue
-                if ny == cy:
-                    s = fmt(nx - cx, dec)
-                    out.append(("h" if last_cmd != "h" else ("" if s.startswith("-") else " ")) + s)
-                    cx = nx
-                    last_cmd = "h"
-                elif nx == cx:
-                    s = fmt(ny - cy, dec)
-                    out.append(("v" if last_cmd != "v" else ("" if s.startswith("-") else " ")) + s)
-                    cy = ny
-                    last_cmd = "v"
+                if ny == cy or nx == cx:
+                    cmd = "h" if ny == cy else "v"
+                    s = fmt((nx - cx) if ny == cy else (ny - cy), dec)
+                    out.append((cmd if last_cmd != cmd else ("" if s.startswith("-") else " ")) + s)
+                    cx, cy = nx, ny
+                    last_cmd = cmd
                 else:
                     body = _join_nums(step_nums(seg[1]))
                     out.append((("" if body.startswith("-") else " ") if last_cmd == "l" else "l") + body)
@@ -1128,22 +950,17 @@ def segments_to_svg_d(cycles, dec=1, close_cycles=True, units=1):
                 last_cmd = "c"
         if close_cycles:
             out.append("Z")
-            last_cmd = "Z"
     return "".join(out)
 
 
 def stitch_region_cycles(region_id, incident_chains):
-    cycles = []
-    out_map = defaultdict(list)
-    open_list = []
-
+    cycles, out_map, open_list = [], defaultdict(list), []
     for item in incident_chains:
-        vs, ve, spt, segs, ang_s, ang_e, is_closed, _other = item
-        if is_closed:
-            cycles.append((spt, segs))
+        if item[6]:
+            cycles.append((item[2], item[3]))
         else:
             open_list.append(item)
-            out_map[vs].append(len(open_list) - 1)
+            out_map[item[0]].append(len(open_list) - 1)
 
     used = [False] * len(open_list)
     for i in range(len(open_list)):
@@ -1162,16 +979,10 @@ def stitch_region_cycles(region_id, incident_chains):
                 nxt = cands[0]
             else:
                 in_rev = cur_end_ang + math.pi
-                best_j = cands[0]
-                best_turn = 1e9
-                for j in cands:
-                    turn = (open_list[j][4] - in_rev) % (2.0 * math.pi)
-                    if turn < 1e-6:
-                        turn = 2.0 * math.pi
-                    if turn < best_turn:
-                        best_turn = turn
-                        best_j = j
-                nxt = best_j
+                nxt = min(
+                    cands,
+                    key=lambda j: ((open_list[j][4] - in_rev) % (2.0 * math.pi)) or (2.0 * math.pi),
+                )
             used[nxt] = True
             _, cur_v, _, segs_n, _, cur_end_ang, _, _ = open_list[nxt]
             segs_acc.extend(segs_n)
@@ -1180,8 +991,188 @@ def stitch_region_cycles(region_id, incident_chains):
 
 
 # ============================================================================
+# Shared RAG, Hierarchy, and SVG Output Helpers
+# ============================================================================
+
+def build_rag_adjacency(comp, grad_map, n_init):
+    adj_len, adj_grad = defaultdict(dict), defaultdict(dict)
+    pairs = []
+    for a, b, ga, gb in (
+        (comp[:, :-1], comp[:, 1:], grad_map[:, :-1], grad_map[:, 1:]),
+        (comp[:-1, :], comp[1:, :], grad_map[:-1, :], grad_map[1:, :]),
+    ):
+        sel = (a > 0) & (b > 0) & (a != b)
+        u = np.minimum(a[sel], b[sel]).astype(np.int64)
+        v = np.maximum(a[sel], b[sel]).astype(np.int64)
+        pairs.append((u * n_init + v, 0.5 * (ga[sel] + gb[sel])))
+    keys = np.concatenate([pairs[0][0], pairs[1][0]])
+    g_all = np.concatenate([pairs[0][1], pairs[1][1]])
+    ord_k = np.argsort(keys)
+    uniq_k, start_idx, counts = np.unique(keys[ord_k], return_index=True, return_counts=True)
+    grad_sums = np.add.reduceat(g_all[ord_k], start_idx)
+    for k, cnt, gs in zip(uniq_k.tolist(), counts.tolist(), grad_sums.tolist()):
+        uu, vv = k // n_init, k % n_init
+        adj_len[uu][vv] = adj_len[vv][uu] = cnt
+        adj_grad[uu][vv] = adj_grad[vv][uu] = gs
+    return adj_len, adj_grad
+
+
+def compute_region_stats(lmap, orig_flat, n_labels):
+    flat = lmap.ravel()
+    area = np.bincount(flat, minlength=n_labels).astype(np.float64)
+    rgb_sum = np.stack([np.bincount(flat, weights=orig_flat[:, j], minlength=n_labels) for j in range(3)], axis=1)
+    mean_rgb = rgb_sum / np.maximum(area, 1.0)[:, None]
+    mean_lab = rgb_list_to_lab(mean_rgb)
+    return area, rgb_sum, mean_rgb, mean_lab
+
+
+def merge_rag_nodes(u, v, cur_area, cur_rgb, cur_lab, parent, alive, adj_len, adj_grad):
+    au, av_ = cur_area[u], cur_area[v]
+    tot = au + av_
+    r = (cur_rgb[u, 0] * au + cur_rgb[v, 0] * av_) / tot
+    g = (cur_rgb[u, 1] * au + cur_rgb[v, 1] * av_) / tot
+    b = (cur_rgb[u, 2] * au + cur_rgb[v, 2] * av_) / tot
+    cur_rgb[u] = (r, g, b)
+    cur_area[u] = tot
+    cur_lab[u] = rgb1_to_lab_fast(r, g, b)
+    parent[v] = u
+    alive[v] = False
+    for w_nb, bl in list(adj_len[v].items()):
+        if w_nb == u or not alive[w_nb]:
+            continue
+        bg = adj_grad[v][w_nb]
+        adj_len[u][w_nb] = adj_len[w_nb][u] = adj_len[u].get(w_nb, 0) + bl
+        adj_grad[u][w_nb] = adj_grad[w_nb][u] = adj_grad[u].get(w_nb, 0.0) + bg
+        adj_len[w_nb].pop(v, None)
+        adj_grad[w_nb].pop(v, None)
+    adj_len[u].pop(v, None)
+    adj_grad[u].pop(v, None)
+    adj_len[v].clear()
+    adj_grad[v].clear()
+    return au, av_, tot
+
+
+def absorb_tiny_regions(n_init, min_px, cur_area, cur_lab, alive, adj_len, merge_fn, preserve_min_px=None, preserve_de=None):
+    tiny_ids = sorted((i for i in range(1, n_init) if cur_area[i] < min_px), key=lambda i: cur_area[i])
+    for v in tiny_ids:
+        if not alive[v] or not adj_len[v]:
+            continue
+        best_u, best_s, min_de = None, 1e18, 1e18
+        lv, av, bv = cur_lab[v, 0], cur_lab[v, 1], cur_lab[v, 2]
+        for u_nb, bl in adj_len[v].items():
+            if not alive[u_nb]:
+                continue
+            de = math.sqrt((lv - cur_lab[u_nb, 0]) ** 2 + (av - cur_lab[u_nb, 1]) ** 2 + (bv - cur_lab[u_nb, 2]) ** 2)
+            if de < min_de:
+                min_de = de
+            s = (de + 1.0) / math.sqrt(bl + 0.5)
+            if s < best_s:
+                best_s, best_u = s, u_nb
+        if preserve_min_px is not None and cur_area[v] >= preserve_min_px and min_de > preserve_de:
+            continue
+        if best_u is not None:
+            merge_fn(best_u, v)
+
+
+def compact_labels(comp, parent, n_init):
+    root = np.arange(n_init, dtype=np.int32)
+    for i in range(1, n_init):
+        j = i
+        while parent[j] != j:
+            j = parent[j]
+        root[i] = j
+    lmap = root[comp]
+    uniq_ids = np.unique(lmap)
+    uniq_ids = uniq_ids[uniq_ids > 0]
+    remap = np.zeros(n_init, dtype=np.int32)
+    for nid, oid in enumerate(uniq_ids, start=1):
+        remap[oid] = nid
+    return remap[lmap], len(uniq_ids)
+
+
+def compute_region_bboxes(lmap, n_reg):
+    ys_nz, xs_nz = np.nonzero(lmap)
+    ids_nz = lmap[ys_nz, xs_nz]
+    ord_nz = np.argsort(ids_nz, kind="stable")
+    ids_s, ys_s, xs_s = ids_nz[ord_nz], ys_nz[ord_nz], xs_nz[ord_nz]
+    bounds = np.searchsorted(ids_s, np.arange(n_reg + 2))
+    bboxes = {}
+    for rid in range(1, n_reg + 1):
+        s_i, e_i = bounds[rid], bounds[rid + 1]
+        if e_i > s_i:
+            bboxes[rid] = (
+                int(xs_s[s_i:e_i].min()), int(ys_s[s_i:e_i].min()),
+                int(xs_s[s_i:e_i].max()), int(ys_s[s_i:e_i].max()),
+            )
+    return bboxes
+
+
+def compute_region_hierarchy(n_reg, neighbors, area, excluded=()):
+    enclosed_in, children_of = {}, defaultdict(list)
+    for rid in range(1, n_reg + 1):
+        if rid in excluded:
+            continue
+        nbs = neighbors[rid]
+        if len(nbs) == 1:
+            p = next(iter(nbs))
+            if p > 0 and area[p] > area[rid]:
+                enclosed_in[rid] = p
+                children_of[p].append(rid)
+
+    def nesting_depth(r):
+        d, cur, seen = 0, r, set()
+        while cur in enclosed_in and cur not in seen:
+            seen.add(cur)
+            cur = enclosed_in[cur]
+            d += 1
+        return d
+
+    return enclosed_in, children_of, nesting_depth
+
+
+def emit_region_element(rid, d_str, fill_str, overlays, fr_attr, st_attr, defs, elements):
+    if overlays:
+        pid, cid = f"p{rid}", f"c{rid}"
+        defs.append(f'<clipPath id="{cid}"><use href="#{pid}"/></clipPath>')
+        elements.append(f'<path id="{pid}" d="{d_str}" fill="{fill_str}"{st_attr}{fr_attr}/>')
+        elements.append(f'<g clip-path="url(#{cid})">{"".join(overlays)}</g>')
+    else:
+        elements.append(f'<path d="{d_str}" fill="{fill_str}"{st_attr}{fr_attr}/>')
+
+
+def write_svg(out_svg, width, height, defs, body):
+    defs_s = f"<defs>{''.join(defs)}</defs>" if defs else ""
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" '
+        f'width="{width}" height="{height}">{defs_s}{body}</svg>'
+    )
+    os.makedirs(os.path.dirname(os.path.abspath(out_svg)), exist_ok=True)
+    with open(out_svg, "w", encoding="utf-8") as f:
+        f.write(svg)
+    return out_svg
+
+
+# ============================================================================
 # Shared Gradient & Soft-Shading Engine
 # ============================================================================
+
+def _solve_gradient_stops(u_s, cols_s, n_stops, mean_rgb):
+    knots = np.linspace(0.0, 1.0, n_stops)
+    Hmat = np.zeros((len(u_s), n_stops), dtype=np.float64)
+    step_u = 1.0 / (n_stops - 1)
+    idx_l = np.clip((u_s / step_u).astype(int), 0, n_stops - 2)
+    frac = (u_s - idx_l * step_u) / step_u
+    Hmat[np.arange(len(u_s)), idx_l] = 1.0 - frac
+    Hmat[np.arange(len(u_s)), idx_l + 1] = frac
+    reg = 3e-2
+    HtH = Hmat.T @ Hmat + reg * np.eye(n_stops)
+    # Shrink weakly-supported stops toward mean_rgb (never toward black 0,0,0)
+    rhs = Hmat.T @ cols_s + reg * mean_rgb[None, :]
+    stop_cols = np.clip(np.linalg.solve(HtH, rhs), 0.0, 255.0)
+    rms = float(np.sqrt(((cols_s - Hmat @ stop_cols) ** 2).mean()))
+    col_span = float(np.linalg.norm(stop_cols.max(axis=0) - stop_cols.min(axis=0)))
+    return knots, stop_cols, rms, col_span
+
 
 def fit_region_fill(mask_local, orig_rgb, x0, y0, scale, defs_list,
                     grad_min_area=260, grad_min_rms=3.0, erode_iter=1,
@@ -1197,8 +1188,7 @@ def fit_region_fill(mask_local, orig_rgb, x0, y0, scale, defs_list,
     mean_rgb = cols.mean(axis=0)
     if use_median_base:
         med_rgb = np.median(cols, axis=0)
-        near_med = (np.linalg.norm(cols - med_rgb, axis=1) < 5.5).mean()
-        base_rgb = med_rgb if near_med > 0.45 else mean_rgb
+        base_rgb = med_rgb if (np.linalg.norm(cols - med_rgb, axis=1) < 5.5).mean() > 0.45 else mean_rgb
     else:
         base_rgb = mean_rgb
 
@@ -1220,78 +1210,44 @@ def fit_region_fill(mask_local, orig_rgb, x0, y0, scale, defs_list,
 
     A = np.stack([np.ones_like(dx), dx, dy], axis=1)
     coef, *_ = np.linalg.lstsq(A, cols_s, rcond=None)
-    B = coef[1:]
-    U, Sv, _ = np.linalg.svd(B)
+    U, _, _ = np.linalg.svd(coef[1:])
     direction = U[:, 0]
     directions = [direction]
     if not use_median_base and len(dx) >= 100:
-        axes = np.linalg.eigh(A[:, 1:].T @ A[:, 1:])[1]
-        directions.extend(axes.T)
+        directions.extend(np.linalg.eigh(A[:, 1:].T @ A[:, 1:])[1].T)
         if len(dx) > 500:
-            # The main curvature axis models a highlight crossing an
-            # entire region even when its mean slope nearly vanishes.
-            quad = np.column_stack((A, dx*dx, 2*dx*dy, dy*dy))
+            quad = np.column_stack((A, dx * dx, 2 * dx * dy, dy * dy))
             a, b, c = np.linalg.lstsq(quad, cols_s.mean(1), rcond=None)[0][-3:]
-            directions.extend(np.linalg.eigh([[a,b],[b,c]])[1].T)
+            directions.extend(np.linalg.eigh([[a, b], [b, c]])[1].T)
             angle = math.atan2(direction[1], direction[0])
-            for offset in (-.35,-.15,.15,.35):
-                directions.append([math.cos(angle+offset), math.sin(angle+offset)])
-    best_kind = "flat"
-    best_rms = flat_rms
-    best_data = None
+            for offset in (-0.35, -0.15, 0.15, 0.35):
+                directions.append([math.cos(angle + offset), math.sin(angle + offset)])
 
-    for direction in directions:
-        proj_s = dx * direction[0] + dy * direction[1]
+    best_kind, best_rms, best_data = "flat", flat_rms, None
+    n_lin = 5 if len(ys_s) >= 200 else 3
+    for d_vec in directions:
+        proj_s = dx * d_vec[0] + dy * d_vec[1]
         t0, t1 = np.percentile(proj_s, [2, 98])
         if t1 - t0 <= 2.5:
             continue
         u_s = np.clip((proj_s - t0) / (t1 - t0), 0.0, 1.0)
-        n_stops = 5 if len(ys_s) >= 200 else 3
-        knots = np.linspace(0.0, 1.0, n_stops)
-        Hmat = np.zeros((len(u_s), n_stops), dtype=np.float64)
-        step_u = 1.0 / (n_stops - 1)
-        idx_l = np.clip((u_s / step_u).astype(int), 0, n_stops - 2)
-        frac = (u_s - idx_l * step_u) / step_u
-        rows = np.arange(len(u_s))
-        Hmat[rows, idx_l] = 1.0 - frac
-        Hmat[rows, idx_l + 1] = frac
-        HtH = Hmat.T @ Hmat + 3e-2 * np.eye(n_stops)
-        stop_cols = np.clip(np.linalg.solve(HtH, Hmat.T @ cols_s + (.03*mean_rgb if not use_median_base else 0)), 0.0, 255.0)
-        lin_pred_s = Hmat @ stop_cols
-        lin_rms = float(np.sqrt(((cols_s - lin_pred_s) ** 2).mean()))
-        col_span = float(np.linalg.norm(stop_cols.max(axis=0) - stop_cols.min(axis=0)))
+        knots, stop_cols, lin_rms, col_span = _solve_gradient_stops(u_s, cols_s, n_lin, mean_rgb)
         if lin_rms < min(flat_rms * lin_ratio, best_rms) and col_span >= col_span_min:
-            best_kind = "linear"
-            best_rms = lin_rms
-            best_data = (direction, cx_l, cy_l, t0, t1, knots, stop_cols)
+            best_kind, best_rms = "linear", lin_rms
+            best_data = (d_vec, cx_l, cy_l, t0, t1, knots, stop_cols)
 
     if len(ys_s) >= 120:
         diff_mag = np.linalg.norm(cols_s - mean_rgb, axis=1)
         top_m = diff_mag >= np.percentile(diff_mag, 82)
         if top_m.sum() >= 18:
-            rcx = float(xs_s[top_m].mean())
-            rcy = float(ys_s[top_m].mean())
+            rcx, rcy = float(xs_s[top_m].mean()), float(ys_s[top_m].mean())
             rad_s = np.hypot(xs_s - rcx, ys_s - rcy)
             r_max = float(np.percentile(rad_s, 97))
             if r_max > 4.0:
                 ur_s = np.clip(rad_s / r_max, 0.0, 1.0)
-                n_rs = 4
-                rknots = np.linspace(0.0, 1.0, n_rs)
-                Hmat = np.zeros((len(ur_s), n_rs), dtype=np.float64)
-                step_r = 1.0 / (n_rs - 1)
-                idx_l = np.clip((ur_s / step_r).astype(int), 0, n_rs - 2)
-                frac = (ur_s - idx_l * step_r) / step_r
-                rows = np.arange(len(ur_s))
-                Hmat[rows, idx_l] = 1.0 - frac
-                Hmat[rows, idx_l + 1] = frac
-                HtH = Hmat.T @ Hmat + 3e-2 * np.eye(n_rs)
-                r_cols = np.clip(np.linalg.solve(HtH, Hmat.T @ cols_s), 0.0, 255.0)
-                rad_pred_s = Hmat @ r_cols
-                rad_rms = float(np.sqrt(((cols_s - rad_pred_s) ** 2).mean()))
-                col_span = float(np.linalg.norm(r_cols.max(axis=0) - r_cols.min(axis=0)))
+                rknots, r_cols, rad_rms, col_span = _solve_gradient_stops(ur_s, cols_s, 4, mean_rgb)
                 if rad_rms < best_rms * 0.92 and rad_rms < flat_rms * (lin_ratio - 0.02) and col_span >= col_span_min:
-                    best_kind = "radial"
-                    best_rms = rad_rms
+                    best_kind, best_rms = "radial", rad_rms
                     best_data = (rcx, rcy, r_max, rknots, r_cols)
 
     if best_kind == "flat":
@@ -1309,48 +1265,38 @@ def fit_region_fill(mask_local, orig_rgb, x0, y0, scale, defs_list,
         return knots[keep], scols[keep]
 
     gid = f"g{len(defs_list)}"
+    half = 0.5 if scale < 1 else 0.0
     if best_kind == "linear":
-        direction, cx_l, cy_l, t0, t1, knots, stop_cols = best_data
+        d_vec, cx_l, cy_l, t0, t1, knots, stop_cols = best_data
         sk, sc = simplify_stops(knots, stop_cols)
-        gx1 = (x0 + (.5 if scale < 1 else 0) + cx_l + direction[0] * t0) / scale
-        gy1 = (y0 + (.5 if scale < 1 else 0) + cy_l + direction[1] * t0) / scale
-        gx2 = (x0 + (.5 if scale < 1 else 0) + cx_l + direction[0] * t1) / scale
-        gy2 = (y0 + (.5 if scale < 1 else 0) + cy_l + direction[1] * t1) / scale
+        gx1, gy1 = (x0 + half + cx_l + d_vec[0] * t0) / scale, (y0 + half + cy_l + d_vec[1] * t0) / scale
+        gx2, gy2 = (x0 + half + cx_l + d_vec[0] * t1) / scale, (y0 + half + cy_l + d_vec[1] * t1) / scale
         stops_s = "".join(
-            (f'<stop stop-color="{hex_color(c)}"/>' if k <= 1e-4 else f'<stop offset="{fmt(k, 2)}" stop-color="{hex_color(c)}"/>')
+            f'<stop stop-color="{hex_color(c)}"/>' if k <= 1e-4 else f'<stop offset="{fmt(k, 2)}" stop-color="{hex_color(c)}"/>'
             for k, c in zip(sk, sc)
         )
         defs_list.append(
             f'<linearGradient id="{gid}" gradientUnits="userSpaceOnUse" '
-            f'x1="{fmt(gx1)}" y1="{fmt(gy1)}" x2="{fmt(gx2)}" y2="{fmt(gy2)}">'
-            f"{stops_s}</linearGradient>"
+            f'x1="{fmt(gx1)}" y1="{fmt(gy1)}" x2="{fmt(gx2)}" y2="{fmt(gy2)}">{stops_s}</linearGradient>'
         )
-        proj_all = (xs_all - cx_l) * direction[0] + (ys_all - cy_l) * direction[1]
-        u_all = np.clip((proj_all - t0) / (t1 - t0), 0.0, 1.0)
-        for ch in range(3):
-            pred_all[:, ch] = np.interp(u_all, sk, sc[:, ch])
-        return f"url(#{gid})", pred_all, mean_rgb
-
+        u_all = np.clip(((xs_all - cx_l) * d_vec[0] + (ys_all - cy_l) * d_vec[1] - t0) / (t1 - t0), 0.0, 1.0)
     else:
         rcx, rcy, r_max, rknots, r_cols = best_data
         sk, sc = simplify_stops(rknots, r_cols)
-        gcx = (x0 + (.5 if scale < 1 else 0) + rcx) / scale
-        gcy = (y0 + (.5 if scale < 1 else 0) + rcy) / scale
-        gr = r_max / scale
+        gcx, gcy, gr = (x0 + half + rcx) / scale, (y0 + half + rcy) / scale, r_max / scale
         stops_s = "".join(
-            (f'<stop stop-color="{hex_color(c)}"/>' if k <= 1e-4 else f'<stop offset="{fmt(k, 2)}" stop-color="{hex_color(c)}"/>')
+            f'<stop stop-color="{hex_color(c)}"/>' if k <= 1e-4 else f'<stop offset="{fmt(k, 2)}" stop-color="{hex_color(c)}"/>'
             for k, c in zip(sk, sc)
         )
         defs_list.append(
             f'<radialGradient id="{gid}" gradientUnits="userSpaceOnUse" '
-            f'cx="{fmt(gcx)}" cy="{fmt(gcy)}" r="{fmt(gr)}">'
-            f"{stops_s}</radialGradient>"
+            f'cx="{fmt(gcx)}" cy="{fmt(gcy)}" r="{fmt(gr)}">{stops_s}</radialGradient>'
         )
-        rad_all = np.hypot(xs_all - rcx, ys_all - rcy)
-        u_all = np.clip(rad_all / r_max, 0.0, 1.0)
-        for ch in range(3):
-            pred_all[:, ch] = np.interp(u_all, sk, sc[:, ch])
-        return f"url(#{gid})", pred_all, mean_rgb
+        u_all = np.clip(np.hypot(xs_all - rcx, ys_all - rcy) / r_max, 0.0, 1.0)
+
+    for ch in range(3):
+        pred_all[:, ch] = np.interp(u_all, sk, sc[:, ch])
+    return f"url(#{gid})", pred_all, mean_rgb
 
 
 def fit_soft_airbrush_overlays(
@@ -1370,7 +1316,6 @@ def fit_soft_airbrush_overlays(
 
     orig_patch = orig_rgb[y0:y0 + h, x0:x0 + w].astype(np.float32)
     g_patch = grad_map[y0:y0 + h, x0:x0 + w]
-
     ek = 5 if scale >= 1.8 else 3
     er_outer = cv2.erode(filled_host_mask, np.ones((ek, ek), np.uint8), iterations=1)
     if er_outer.sum() < min_valid_px:
@@ -1381,7 +1326,8 @@ def fit_soft_airbrush_overlays(
 
     m_f = smooth_valid.astype(np.float32)
     m_blur = np.maximum(cv2.GaussianBlur(m_f, (0, 0), sigma_smooth), 1e-4)
-    active = (er_outer > 0)
+    active = er_outer > 0
+    yy_g, xx_g = np.mgrid[0:h, 0:w]
 
     overlays = []
     prof_k = np.array([0.0, 0.35, 0.70, 1.0])
@@ -1391,52 +1337,41 @@ def fit_soft_airbrush_overlays(
         if len(overlays) >= max_blobs:
             break
         diff = (orig_patch - cur_pred) * m_f[..., None]
-        sm_res = np.stack(
-            [cv2.GaussianBlur(diff[..., c], (0, 0), sigma_smooth) / m_blur for c in range(3)],
-            axis=-1,
-        )
+        sm_res = np.stack([cv2.GaussianBlur(diff[..., c], (0, 0), sigma_smooth) / m_blur for c in range(3)], axis=-1)
         sm_mag = np.linalg.norm(sm_res, axis=-1) * active
         if float(sm_mag.max()) < min_blob_rgb:
             break
 
-        cand_mask = (sm_mag >= min_blob_rgb).astype(np.uint8)
-        n_cc, cc = cv2.connectedComponents(cand_mask, 8)
+        n_cc, cc = cv2.connectedComponents((sm_mag >= min_blob_rgb).astype(np.uint8), 8)
         if n_cc <= 1:
             break
-        best_lbl = 0
-        best_energy = 0.0
+        best_lbl, best_energy = 0, 0.0
         for lbl in range(1, n_cc):
-            cm = (cc == lbl)
+            cm = cc == lbl
             if int((cm & smooth_valid).sum()) < min_valid_px:
                 active[cm] = False
                 m_f[cm] = 0.0
                 continue
             energy = float((sm_mag[cm] ** 2).sum())
             if energy > best_energy:
-                best_energy = energy
-                best_lbl = lbl
+                best_energy, best_lbl = energy, lbl
         if best_lbl == 0:
             break
 
-        cm_best = (cc == best_lbl)
-        masked_mag = np.where(cm_best, sm_mag, -1.0)
-        py, px = np.unravel_index(int(masked_mag.argmax()), (h, w))
-
+        cm_best = cc == best_lbl
+        py, px = np.unravel_index(int(np.where(cm_best, sm_mag, -1.0).argmax()), (h, w))
         peak_vec = sm_res[py, px]
         peak_norm = float(np.linalg.norm(peak_vec))
         if peak_norm < min_blob_rgb:
             active[cm_best] = False
             continue
-        unit_vec = peak_vec / peak_norm
-        proj = (sm_res * unit_vec[None, None, :]).sum(axis=-1) * active
-
-        blob_mask = (proj >= 0.30 * peak_norm).astype(np.uint8)
-        _, cc2 = cv2.connectedComponents(blob_mask, 8)
+        proj = (sm_res * (peak_vec / peak_norm)[None, None, :]).sum(axis=-1) * active
+        _, cc2 = cv2.connectedComponents((proj >= 0.30 * peak_norm).astype(np.uint8), 8)
         lbl2 = cc2[py, px]
         if lbl2 == 0:
             active[cm_best] = False
             continue
-        bmask = (cc2 == lbl2)
+        bmask = cc2 == lbl2
         b_valid = bmask & (m_f > 0)
         if int(b_valid.sum()) < min_valid_px:
             active[bmask] = False
@@ -1453,27 +1388,20 @@ def fit_soft_airbrush_overlays(
         bys, bxs = np.nonzero(bmask)
         bw = proj[bys, bxs].astype(np.float64)
         wsum = bw.sum()
-        cx = float((bxs * bw).sum() / wsum)
-        cy = float((bys * bw).sum() / wsum)
+        cx, cy = float((bxs * bw).sum() / wsum), float((bys * bw).sum() / wsum)
         ddx, ddy = bxs - cx, bys - cy
         cxx = float((bw * ddx * ddx).sum() / wsum)
         cyy = float((bw * ddy * ddy).sum() / wsum)
         cxy = float((bw * ddx * ddy).sum() / wsum)
         evals, evecs = np.linalg.eigh(np.array([[cxx, cxy], [cxy, cyy]]))
-        min_ev = 16.0 if scale >= 1.8 else 4.0
-        evals = np.maximum(evals, min_ev)
-        rx = float(math.sqrt(evals[1]) * 2.55)
-        ry = float(math.sqrt(evals[0]) * 2.55)
+        evals = np.maximum(evals, 16.0 if scale >= 1.8 else 4.0)
+        rx, ry = float(math.sqrt(evals[1]) * 2.55), float(math.sqrt(evals[0]) * 2.55)
         ang_rad = math.atan2(evecs[1, 1], evecs[0, 1])
         ang_deg = math.degrees(ang_rad)
 
         icy, icx = int(round(np.clip(cy, 0, h - 1))), int(round(np.clip(cx, 0, w - 1)))
-        if mask_local[icy, icx]:
-            base_c = cur_pred[icy, icx].astype(np.float64)
-        else:
-            base_c = cur_pred[b_valid].mean(axis=0).astype(np.float64)
+        base_c = (cur_pred[icy, icx] if mask_local[icy, icx] else cur_pred[b_valid].mean(axis=0)).astype(np.float64)
 
-        yy_g, xx_g = np.mgrid[0:h, 0:w]
         ca, sa = math.cos(-ang_rad), math.sin(-ang_rad)
         gx_r = (xx_g - cx) * ca - (yy_g - cy) * sa
         gy_r = (xx_g - cx) * sa + (yy_g - cy) * ca
@@ -1485,8 +1413,7 @@ def fit_soft_airbrush_overlays(
             m_f[bmask] = 0.0
             continue
 
-        r_in = re_map[in_ell]
-        w_in = np.interp(r_in, prof_k, prof_a)
+        w_in = np.interp(re_map[in_ell], prof_k, prof_a)
         actual_diff = (orig_patch[in_ell] - cur_pred[in_ell]).astype(np.float64)
         delta_c = (w_in[:, None] * actual_diff).sum(axis=0) / max(float((w_in * w_in).sum()), 1e-6)
 
@@ -1515,24 +1442,20 @@ def fit_soft_airbrush_overlays(
         alpha_max = float(np.clip(req_a * 1.15, 0.22, 0.90))
         target_rgb = np.clip(base_c + delta_c / alpha_max, 0.0, 255.0)
         eff_delta = alpha_max * (target_rgb - base_c)
-        after_mse2 = float(((actual_diff - w_in[:, None] * eff_delta[None, :]) ** 2).mean())
-        if after_mse2 >= before_mse * (mse_improve_req + 0.08):
+        if float(((actual_diff - w_in[:, None] * eff_delta[None, :]) ** 2).mean()) >= before_mse * (mse_improve_req + 0.08):
             active[bmask] = False
             m_f[bmask] = 0.0
             continue
 
         if scale < 1:
-            # Verify source-over, including high-gradient pixels excluded
-            # from the fit, with the same rounded color/stops as the SVG.
             target_rgb = np.rint(target_rgb)
-            w_full = np.interp(re_map, prof_k, np.round(prof_a*alpha_max, 2))
+            w_full = np.interp(re_map, prof_k, np.round(prof_a * alpha_max, 2))
             active_px = (w_full > 0) & (mask_local > 0)
             residual = orig_patch[active_px] - cur_pred[active_px]
-            change = w_full[active_px, None]*(target_rgb-cur_pred[active_px])
-            gain = np.sum(change*(2*residual-change))
-            if gain < max(26000, .12*np.sum(residual**2)):
+            change = w_full[active_px, None] * (target_rgb - cur_pred[active_px])
+            if np.sum(change * (2 * residual - change)) < max(26000, 0.12 * np.sum(residual ** 2)):
                 active[bmask] = False
-                m_f[bmask] = 0
+                m_f[bmask] = 0.0
                 continue
         else:
             w_full = np.interp(np.clip(re_map, 0.0, 1.0), prof_k, prof_a) * alpha_max
@@ -1541,47 +1464,60 @@ def fit_soft_airbrush_overlays(
         gid = f"b{len(defs_list)}"
         col_hex = hex_color(target_rgb)
         stops_s = "".join(
-            (f'<stop stop-color="{col_hex}" stop-opacity="{fmt(a * alpha_max, 2)}"/>'
-             if k <= 1e-4 else
-             f'<stop offset="{fmt(k, 2)}" stop-color="{col_hex}" stop-opacity="{fmt(a * alpha_max, 2)}"/>')
+            f'<stop stop-color="{col_hex}" stop-opacity="{fmt(a * alpha_max, 2)}"/>'
+            if k <= 1e-4 else
+            f'<stop offset="{fmt(k, 2)}" stop-color="{col_hex}" stop-opacity="{fmt(a * alpha_max, 2)}"/>'
             for k, a in zip(prof_k, prof_a)
         )
-        defs_list.append(
-            f'<radialGradient id="{gid}">{stops_s}</radialGradient>'
-        )
-        gcx = (x0 + cx + (.5 if scale < 1 else 0)) / scale
-        gcy = (y0 + cy + (.5 if scale < 1 else 0)) / scale
-        grx = rx / scale
-        gry = ry / scale
+        defs_list.append(f'<radialGradient id="{gid}">{stops_s}</radialGradient>')
+        half = 0.5 if scale < 1 else 0.0
+        gcx, gcy = (x0 + cx + half) / scale, (y0 + cy + half) / scale
+        grx, gry = rx / scale, ry / scale
         tr = f' transform="rotate({fmt(ang_deg, 1)} {fmt(gcx)} {fmt(gcy)})"' if abs(ang_deg) > 1.0 and abs(grx - gry) / max(grx, gry) > 0.08 else ""
-        overlays.append(
-            f'<ellipse cx="{fmt(gcx)}" cy="{fmt(gcy)}" rx="{fmt(grx)}" ry="{fmt(gry)}" fill="url(#{gid})"{tr}/>'
-        )
+        overlays.append(f'<ellipse cx="{fmt(gcx)}" cy="{fmt(gcy)}" rx="{fmt(grx)}" ry="{fmt(gry)}" fill="url(#{gid})"{tr}/>')
 
-    if return_updated_pred:
-        return overlays, cur_pred[ys, xs]
-    return overlays
+    return (overlays, cur_pred[ys, xs]) if return_updated_pred else overlays
 
 
 # ============================================================================
-# Shared Closed-Loop Sharp Residual Micro-Detail Recovery Engine
+# Closed-Loop Sharp Residual Micro-Detail Recovery Engine (Photo Mode)
 # ============================================================================
 
-def render_feedback(page, svg):
+@contextlib.contextmanager
+def playwright_session():
+    """Reusable Playwright Chromium page for batch vectorization."""
+    browser = None
+    try:
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch()
+            page = browser.new_page()
+            page.set_default_timeout(30000)
+            yield page
+    except Exception as exc:
+        print(f"    [WARN] Playwright unavailable ({type(exc).__name__}: {exc})", flush=True)
+        yield None
+    finally:
+        if browser is not None:
+            try:
+                browser.close()
+            except Exception:
+                pass
+
+
+def render_feedback(page, svg, timeout=30000):
     """Render exactly the serialized geometry at device scale 1."""
-    page.set_content('<!doctype html><body style="margin:0;overflow:hidden">'+svg+'</body>')
-    png = page.screenshot()
+    page.set_content('<!doctype html><body style="margin:0;overflow:hidden">' + svg + '</body>', timeout=timeout)
+    png = page.screenshot(timeout=timeout)
     return cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_COLOR)[:, :, ::-1].astype(np.float32)
 
 
 def detail_shape(mask, x, y, tolerance):
-    """Trace a subpixel smooth isophote with Bezier curves (zero jagged polygon crumbs!)."""
+    """Trace a subpixel smooth isophote with Bezier curves."""
     h, w = mask.shape
     padded = cv2.copyMakeBorder(mask, 1, 1, 1, 1, cv2.BORDER_CONSTANT)
-    high = cv2.resize(padded, None, fx=4, fy=4, interpolation=cv2.INTER_LINEAR)
-    high = cv2.GaussianBlur(high, (0, 0), 0.9)
-    contours, _ = cv2.findContours((high >= 112).astype(np.uint8),
-                                   cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
+    high = cv2.GaussianBlur(cv2.resize(padded, None, fx=4, fy=4, interpolation=cv2.INTER_LINEAR), (0, 0), 0.9)
+    contours, _ = cv2.findContours((high >= 112).astype(np.uint8), cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
     polys, cycles = [], []
     for c in contours:
         if len(c) < 8:
@@ -1590,20 +1526,15 @@ def detail_shape(mask, x, y, tolerance):
         if area4 < 24.0:
             continue
         p0 = c.reshape(-1, 2).astype(np.float64) - 4.0
-        # Reject tiny jagged splinter crumbs (huge perimeter^2 / area on small blobs)
         perim = float(cv2.arcLength(c, True))
         if area4 < 160.0 and (perim * perim) / max(area4, 1.0) > 65.0:
             continue
-        # Smooth contour in 4x space before fitting curves!
         p_closed = np.vstack([p0, p0[0:1]])
         p_sm = _taubin_pass(p_closed, p_closed, True, n_iter=4, lam=0.42, mu=-0.44, max_disp=1.6)
-        # Convert to 4x global integer-quarter-pixel coords for compact SVG inside scale(.25)
-        p_glob = p_sm + np.array([4.0 * x, 4.0 * y])
-        segs, spt = fit_chain_segments(p_glob, closed=True, tol=tolerance * 4.0, corner_angle=48.0, corner_win=6)
+        segs, spt = fit_chain_segments(p_sm + np.array([4.0 * x, 4.0 * y]), closed=True, tol=tolerance * 4.0, corner_angle=48.0, corner_win=6)
         if not segs:
             continue
         cycles.append((spt, segs))
-        # Rasterize smoothed polygon for exact coverage scoring
         polys.append(np.rint(p_sm[:-1] * 2.0 + 1.0).astype(np.int32))
     if not cycles:
         return None, None
@@ -1621,23 +1552,21 @@ def fit_glaze(target, under, coverage):
     old = weight * under
     diff = target - under
     norm = float(coverage @ coverage)
-    if norm < .1:
+    if norm < 0.1:
         return None
     mean = coverage @ old / norm
     delta = coverage @ diff / norm
-    # Project out the constant color term and solve for alpha. The
-    # smallest unclipped alpha is also a candidate when color saturates.
     variation = old - weight * mean
-    alpha = -np.sum(variation * diff) / max(np.sum(variation**2), .001)
-    required = np.max(np.maximum(delta/(255.01-mean), -delta/(mean+.01)))
-    alphas = np.array([1., np.clip(max(alpha,required), .05, 1.), np.clip(alpha, .08, 1.)])
-    alphas = np.round(alphas, 2)
-    colors = np.clip(np.rint(mean + delta / alphas[:,None]), 0, 255)
-    # Evaluate gain through dot products, including partially covered pixels.
-    offset = alphas[:, None] * (colors-mean)
-    gains = (norm*(offset*(2*delta-offset)).sum(1)
-             - alphas*(2*np.sum(variation*diff)+alphas*np.sum(variation**2)))
-    best = np.argmax(gains * [1.07, 1., 1.])
+    alpha = -np.sum(variation * diff) / max(np.sum(variation ** 2), 0.001)
+    required = np.max(np.maximum(delta / (255.01 - mean), -delta / (mean + 0.01)))
+    alphas = np.round(np.array([1.0, np.clip(max(alpha, required), 0.05, 1.0), np.clip(alpha, 0.08, 1.0)]), 2)
+    colors = np.clip(np.rint(mean + delta / alphas[:, None]), 0, 255)
+    offset = alphas[:, None] * (colors - mean)
+    gains = (
+        norm * (offset * (2 * delta - offset)).sum(1)
+        - alphas * (2 * np.sum(variation * diff) + alphas * np.sum(variation ** 2))
+    )
+    best = np.argmax(gains * [1.07, 1.0, 1.0])
     return gains[best], colors[best], alphas[best]
 
 
@@ -1645,110 +1574,98 @@ def synthesize_residual_details(orig_rgb, canvas, fg_mask, sal_map, threshold, b
     """Rank coherent residuals by weighted error reduction per SVG byte."""
     diff = orig_rgb - canvas
     lum = diff.mean(2)
-    mag = np.sqrt(np.mean(diff*diff, axis=2))
+    mag = np.sqrt(np.mean(diff * diff, axis=2))
     hot = fg_mask & (mag >= threshold)
+
+    def local(a):
+        return cv2.blur(a, (7, 7))
+
+    def variance(a):
+        return np.maximum(0, local(a * a) - local(a) ** 2)
+
+    denom = 58.5 + variance(orig_rgb.mean(2)) + variance(canvas.mean(2))
+    merit = mag * mag + 2500 * ((lum - local(lum)) ** 2 * local(1.0 / denom))
     candidates = []
-    cel = sal_map is None
-    if not cel:
-        # Weight local structure where luminance variance is small:
-        # a faint strand on a smooth background is perceptually important.
-        def local(a):
-            return cv2.blur(a, (7, 7))
-        def variance(a):
-            return np.maximum(0, local(a*a)-local(a)**2)
-        denom = 58.5 + variance(orig_rgb.mean(2)) + variance(canvas.mean(2))
-        contrast = (lum-local(lum))**2 * local(1/denom)
-        merit = mag*mag + 2500*contrast
     for sign in (False, True):
         binary = (hot & ((lum >= 0) == sign)).astype(np.uint8)
-        count, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
-        energy = np.bincount(labels.ravel(), weights=(mag*mag).ravel())
-        value = energy if cel else np.bincount(labels.ravel(), weights=merit.ravel())
-        sal = None if cel else np.bincount(labels.ravel(), weights=sal_map.ravel())
-        for i in np.flatnonzero((stats[:, 4] >= 3) & (stats[:,4] < 20000) & (energy > 550)):
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
+        energy = np.bincount(labels.ravel(), weights=(mag * mag).ravel())
+        value = np.bincount(labels.ravel(), weights=merit.ravel())
+        sal = np.bincount(labels.ravel(), weights=sal_map.ravel())
+        for i in np.flatnonzero((stats[:, 4] >= 3) & (stats[:, 4] < 20000) & (energy > 550)):
             if i == 0:
                 continue
-            x,y,w,h,n = stats[i].tolist()
-            if n < 6 and energy[i] < n * 24**2/3:
+            x, y, w, h, n = stats[i].tolist()
+            if n < 6 and energy[i] < n * 24 ** 2 / 3:
                 continue
-            importance = 1 if cel else (.9 + .004*(sal[i]/n)**2)
-            estimate = value[i] * importance / ((28+4*n**.72) if cel else (34+3.8*n**.86))
-            candidates.append((estimate, importance, x,y,w,h,i,labels))
+            importance = 0.9 + 0.004 * (sal[i] / n) ** 2
+            estimate = value[i] * importance / (34 + 3.8 * n ** 0.86)
+            candidates.append((estimate, importance, x, y, w, h, i, labels))
 
     candidates.sort(key=lambda c: -c[0])
-    paths = []
-    spent = 0
-    for _, priority, x,y,w,h,i,labels in candidates:
+    paths, spent = [], 0
+    for _, priority, x, y, w, h, i, labels in candidates:
         if spent >= budget:
             break
-        region = np.s_[y:y+h,x:x+w]
+        region = np.s_[y:y + h, x:x + w]
         member = labels[region] == i
-        # Preserve the strength of fractional edge samples at the contour.
         strength = mag[region]
         peak = max(threshold, float(strength[member].mean()))
-        mask = np.where(member, np.minimum(255, strength*(255/peak)), 0).astype(np.uint8)
-        d, cover = detail_shape(mask, x, y, .45 if cel else (.56 if priority>1.6 else .78))
+        mask = np.where(member, np.minimum(255, strength * (255 / peak)), 0).astype(np.uint8)
+        d, cover = detail_shape(mask, x, y, 0.56 if priority > 1.6 else 0.78)
         if not d:
             continue
         hit = cover > 0
-        if cel and not fg_mask[region][hit].all():
-            continue
         target, under = orig_rgb[region][hit], canvas[region][hit]
         fit = fit_glaze(target, under, cover[hit])
         if fit is None:
             continue
         gain, color, alpha = fit
-        if gain < .18 * np.sum((target-under)**2):
+        if gain < 0.18 * np.sum((target - under) ** 2):
             continue
-        opacity = '' if alpha == 1 else f' opacity="{fmt(alpha,2)}"'
+        opacity = "" if alpha == 1 else f' opacity="{fmt(alpha, 2)}"'
         path = f'<path fill="{hex_color(color)}"{opacity} d="{d}"/>'
         if len(path) + spent > budget:
-            if budget-spent < 80:
+            if budget - spent < 80:
                 break
             continue
         paths.append(path)
         spent += len(path)
-        canvas[region][hit] = under + (color-under)*(alpha*cover[hit,None])
+        canvas[region][hit] = under + (color - under) * (alpha * cover[hit, None])
     return paths
 
 
-def soften_transitions(orig, canvas, fg, budget):
-    """Bridge artificial value jumps across patches of continuous tone.
-
-    Select centers by excess gradient on smooth source areas, fit radial
-    opacity and color to the full disk, and reject any increase in SSE.
-    """
+def soften_transitions(orig, canvas, fg, budget, defs):
+    """Bridge artificial value jumps; emits <radialGradient> into defs and returns <circle> shapes."""
     h, w = fg.shape
+
     def slope(rgb):
         lum = rgb.mean(2)
-        return cv2.magnitude(cv2.Sobel(lum, -1, 1, 0), cv2.Sobel(lum, -1, 0, 1))/8
+        return cv2.magnitude(cv2.Sobel(lum, -1, 1, 0), cv2.Sobel(lum, -1, 0, 1)) / 8
 
     raw = slope(orig)
-    smooth = cv2.blur(np.minimum(raw, 15), (11,11))
+    smooth = cv2.blur(np.minimum(raw, 15), (11, 11))
     excess = np.maximum(0, slope(canvas) - raw)
-    weight = np.clip((2.6-smooth)/1.5, 0, 1) * fg
-    score = cv2.blur(np.minimum(8,excess)**2 * weight, (11,11)) * weight
-    maxima = cv2.dilate(score, np.ones((17,17), np.uint8))
-    centers = np.argwhere((score == maxima) & (score > .1))
-    centers = sorted(centers, key=lambda pt: -score[tuple(pt)])
-    paths = []
-    spent = 0
-    for y,x in centers[:600]:
-        if spent+240 > budget:
+    weight = np.clip((2.6 - smooth) / 1.5, 0, 1) * fg
+    score = cv2.blur(np.minimum(8, excess) ** 2 * weight, (11, 11)) * weight
+    maxima = cv2.dilate(score, np.ones((17, 17), np.uint8))
+    centers = sorted(np.argwhere((score == maxima) & (score > 0.1)), key=lambda pt: -score[tuple(pt)])
+    shapes, spent = [], 0
+    for y, x in centers[:600]:
+        if spent + 240 > budget:
             break
         best = None
         for radius in (48, 28, 16):
-            region = np.s_[max(0,y-radius):min(h,y+radius+1),
-                           max(0,x-radius):min(w,x+radius+1)]
+            region = np.s_[max(0, y - radius):min(h, y + radius + 1), max(0, x - radius):min(w, x + radius + 1)]
             yy, xx = np.ogrid[region]
-            cover = np.maximum(0., 1-np.hypot(xx-x,yy-y)/radius)
+            cover = np.maximum(0.0, 1 - np.hypot(xx - x, yy - y) / radius)
             hit = cover > 0
             a, b = orig[region][hit], canvas[region][hit]
             fit = fit_glaze(a, b, cover[hit])
             if fit is None:
                 continue
             gain, col, alpha = fit
-            if alpha < .18 or gain < max(1300, .12*np.sum((a-b)**2)):
+            if alpha < 0.18 or gain < max(1300, 0.12 * np.sum((a - b) ** 2)):
                 continue
             if best is None or gain > best[0]:
                 best = gain, radius, col, alpha, region, cover
@@ -1756,80 +1673,91 @@ def soften_transitions(orig, canvas, fg, budget):
             continue
         _, r, col, alpha, region, cover = best
         color = hex_color(col)
-        gid = f't{len(paths)}'
-        path = (f'<radialGradient id="{gid}"><stop stop-color="{color}" stop-opacity="{fmt(alpha,2)}"/>'
-                f'<stop offset="1" stop-color="{color}" stop-opacity="0"/></radialGradient>'
-                f'<circle cx="{x}.5" cy="{y}.5" r="{r}" fill="url(#{gid})"/>')
-        paths.append(path)
-        spent += len(path)
-        canvas[region] += (col-canvas[region])*(cover[..., None]*alpha)
-    return paths
+        gid = f"t{len(defs)}"
+        grad_def = (
+            f'<radialGradient id="{gid}"><stop stop-color="{color}" stop-opacity="{fmt(alpha, 2)}"/>'
+            f'<stop offset="1" stop-color="{color}" stop-opacity="0"/></radialGradient>'
+        )
+        circle = f'<circle cx="{x}.5" cy="{y}.5" r="{r}" fill="url(#{gid})"/>'
+        defs.append(grad_def)
+        shapes.append(circle)
+        spent += len(grad_def) + len(circle)
+        canvas[region] += (col - canvas[region]) * (cover[..., None] * alpha)
+    return shapes
 
 
-
-def refine_svg(orig_rgb, fg, sal_map, defs, elements, sil_d):
-    from playwright.sync_api import sync_playwright
+def refine_svg(orig_rgb, fg, sal_map, defs, elements, sil_d, browser=None, page=None):
     h, w = fg.shape
-    head = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}">'
-            f'<defs>{"".join(defs)}</defs>')
-    if sil_d:
-        head += '<g clip-path="url(#sil)">'
-    tail = ('</g>' if sil_d else '') + '</svg>'
-    cel = sal_map is None
+
     def assemble():
-        return head+''.join(elements)+tail
+        clip_open = '<g clip-path="url(#sil)">' if sil_d else ""
+        clip_close = "</g>" if sil_d else ""
+        return f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}"><defs>{"".join(defs)}</defs>{clip_open}{"".join(elements)}{clip_close}</svg>'
+
     scale_area = math.sqrt((w * h) / (1024.0 * 1536.0))
-    limit = int((239 * 1024 if cel else 948 * 1024) * max(0.35, min(2.5, scale_area)))
-    room = limit-len(assemble())-300
-    passes = [(36, .68), (18, .32)] if cel else [(24,.22), (13,.27), (7,.51)]
-    count = 0
+    limit = int(948 * 1024 * max(0.35, min(2.5, scale_area)))
+    room = limit - len(assemble()) - 300
     if room < 100:
-        return count
+        return 0
+
     fg_eval = fg
-    if sil_d and not cel:
-        # Avoid chasing white-background antialiasing fringes on transparent photo cutouts
+    if sil_d:
         fg_er = cv2.erode(fg.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
         if fg_er.any():
             fg_eval = fg_er
+
+    def _run_on_page(active_page):
+        nonlocal room
+        count = 0
+        active_page.set_viewport_size({"width": w, "height": h})
+        active_page.set_default_timeout(30000)
+        canvas = render_feedback(active_page, assemble())
+        transitions = soften_transitions(orig_rgb, canvas, fg_eval, min(30000, room // 12), defs)
+        elements.extend(transitions)
+        room -= sum(map(len, transitions))
+        print(f"    soft transitions: {len(transitions)}", flush=True)
+        left = 0
+        for threshold, fraction in ((24, 0.22), (13, 0.27), (7, 0.51)):
+            canvas = render_feedback(active_page, assemble())
+            left += int(room * fraction)
+            paths = synthesize_residual_details(orig_rgb, canvas, fg_eval, sal_map, threshold, left)
+            left -= sum(map(len, paths))
+            if paths:
+                elements.extend(['<g transform="scale(.25) translate(.5 .5)" fill-rule="evenodd">', *paths, '</g>'])
+            count += len(paths)
+            mse = ((orig_rgb[fg_eval] - canvas[fg_eval]) ** 2).mean()
+            print(f"    threshold={threshold}: {len(paths)} paths, predicted PSNR={10 * np.log10(65025 / max(mse, 1e-9)):.2f}", flush=True)
+        return count
+
     try:
-        with sync_playwright() as pw:
-            browser = pw.chromium.launch()
-            page = browser.new_page(viewport=dict(width=w, height=h))
-            if not cel:
-                canvas = render_feedback(page, assemble())
-                transitions = soften_transitions(orig_rgb, canvas, fg_eval, min(30000, room // 12))
-                elements.extend(transitions)
-                room -= sum(map(len, transitions))
-                print(f"    soft transitions: {len(transitions)}", flush=True)
-            left = 0
-            for threshold, fraction in passes:
-                canvas = render_feedback(page, assemble())
-                left += int(room * fraction)
-                paths = synthesize_residual_details(orig_rgb, canvas, fg_eval, sal_map, threshold, left)
-                left -= sum(map(len, paths))
-                if paths:
-                    elements.extend(['<g transform="scale(.25) translate(.5 .5)" fill-rule="evenodd">', *paths, '</g>'])
-                count += len(paths)
-                mse = ((orig_rgb[fg_eval] - canvas[fg_eval]) ** 2).mean()
-                print(f"    threshold={threshold}: {len(paths)} paths, predicted PSNR={10 * np.log10(65025 / max(mse, 1e-9)):.2f}", flush=True)
-            browser.close()
+        if page is not None:
+            return _run_on_page(page)
+        if browser is not None:
+            owned_tab = browser.new_page()
+            try:
+                return _run_on_page(owned_tab)
+            finally:
+                owned_tab.close()
+        with playwright_session() as owned_page:
+            if owned_page is None:
+                return 0
+            return _run_on_page(owned_page)
     except Exception as exc:
         print(f"    [WARN] Playwright feedback skipped ({type(exc).__name__}: {exc}); keeping structural SVG.", flush=True)
-    return count
+        return 0
+
 
 # ============================================================================
 # ENGINE A: Multi-Scale Continuous-Tone Engine (Photos, Cosplay, Painterly, 3D)
 # ============================================================================
 
+@functools.lru_cache(maxsize=1)
+def _get_face_cascade():
+    return feature.Cascade(data.lbp_frontal_face_cascade_filename())
+
+
 def compute_saliency_map(rgb_u8, grad_map):
-    """
-    100% general perceptual detail-importance field:
-    - Multi-scale edge density + local Lab contrast variance + fine texture coherence
-    - Naturally boosts faces, eyes, lips, jewelry, chains, hair highlights, ruffles, boots
-      while keeping smooth walls and uniform backgrounds low-weight!
-    """
     lab = rgb_to_lab_f32(rgb_u8)
-    # Local color variance in 19x19 window
     var_sum = np.zeros(lab.shape[:2], dtype=np.float32)
     for c in range(3):
         ch = lab[..., c]
@@ -1837,70 +1765,47 @@ def compute_saliency_map(rgb_u8, grad_map):
         m2 = cv2.GaussianBlur(ch * ch, (0, 0), 6.0)
         var_sum += np.maximum(m2 - m1 * m1, 0.0)
     local_std = np.sqrt(var_sum)
-
-    # Fine structured edge energy (high on eyes, lashes, gold chains, stars, hair strands)
     edge_density = cv2.GaussianBlur(np.minimum(grad_map, 30.0), (0, 0), 7.0)
-    # Sharp high-contrast micro-structure (eyes, pupils, chains, metal glints)
     sharp_micro = cv2.GaussianBlur((grad_map > 10.0).astype(np.float32), (0, 0), 9.0)
+    sal = np.clip(0.55 + 0.14 * local_std + 0.35 * edge_density + 5.5 * sharp_micro, 0.55, 6.5)
 
-    # Combine smoothly into importance multiplier in [0.55 .. 6.5]
-    raw = 0.55 + 0.14 * local_std + 0.35 * edge_density + 5.5 * sharp_micro
-    sal = np.clip(raw, 0.55, 6.5)
-    # Boost compact, structured edges near likely faces, including tilted
-    # portraits. Never use the detector as a crop or segmentation mask.
     h, w = grad_map.shape
-    detector = feature.Cascade(data.lbp_frontal_face_cascade_filename())
-    boost = np.ones_like(sal)
-    yy, xx = np.ogrid[:h, :w]
     side = min(h, w)
+    boost = np.ones_like(sal)
     if side >= 96:
+        detector = _get_face_cascade()
+        yy, xx = np.ogrid[:h, :w]
         for angle in (0, -20, 20):
-            rot = cv2.getRotationMatrix2D((w/2, h/2), angle, 1)
+            rot = cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1)
             frame = cv2.warpAffine(rgb_u8, rot, (w, h), borderMode=cv2.BORDER_REFLECT)
             boxes = detector.detect_multi_scale(
                 frame, scale_factor=1.1, step_ratio=1.1, min_neighbor_number=3,
-                min_size=(max(48, side//14),)*2, max_size=(side//2,)*2)
+                min_size=(max(48, side // 14),) * 2, max_size=(side // 2,) * 2,
+            )
             for box in boxes:
-                x, y, size = box['c'], box['r'], box['width']
-                crop = frame[y:y+size, x:x+size].astype(np.float32)
-                r, g, b = crop.transpose(2, 0, 1)
-                warmth = ((r > g+9) & (r > b+3)).mean()
-                if warmth < .18:
+                x, y, size = box["c"], box["r"], box["width"]
+                r, g, b = frame[y:y + size, x:x + size].astype(np.float32).transpose(2, 0, 1)
+                if ((r > g + 9) & (r > b + 3)).mean() < 0.18:
                     continue
-                cx, cy = cv2.invertAffineTransform(rot) @ [x+size/2, y+size/2, 1]
-                radius = ((xx-cx)**2+(yy-cy)**2)/size**2
-                np.maximum(boost, 1 + 7*np.exp(-1.35*radius), out=boost)
+                cx, cy = cv2.invertAffineTransform(rot) @ [x + size / 2, y + size / 2, 1]
+                radius = ((xx - cx) ** 2 + (yy - cy) ** 2) / size ** 2
+                np.maximum(boost, 1 + 7 * np.exp(-1.35 * radius), out=boost)
     return sal * boost
 
 
 def photo_oversegment_and_merge(orig_rgb, fg, grad_map, sal_map,
                                 n_slic=4200, target_regions=880, subsplit_rms=6.8):
-    """
-    1. Edge-adhering SLIC superpixels on gently denoised image (zero jagged contour noise!)
-    2. High-variance Lab sub-splitting (splits mixed superpixels on eyes, lashes, lips,
-       gold chains, star edges, and hair strands into crisp sub-regions!)
-    3. Merge adjacent regions by the increase in RGB plane fitting error.
-    """
     t0 = time.time()
     H, W = orig_rgb.shape[:2]
     rgb_u8 = np.clip(orig_rgb, 0, 255).astype(np.uint8)
-    # Mild bilateral keeps edges razor-sharp while killing sensor grain
     sm_u8 = cv2.bilateralFilter(rgb_u8, 5, 14, 5)
-
-    # Step 1: SLIC superpixels
-    slic_lbl = slic(
-        sm_u8, n_segments=n_slic, compactness=11.0, sigma=0.6,
-        start_label=1, enforce_connectivity=True,
-    ).astype(np.int32)
+    slic_lbl = slic(sm_u8, n_segments=n_slic, compactness=11.0, sigma=0.6, start_label=1, enforce_connectivity=True).astype(np.int32)
     if not fg.all():
         slic_lbl[~fg] = 0
-
     t1 = time.time()
 
-    # Step 2: Sub-split high-variance superpixels (eyes, lips, chains, stars, hair strands!)
     lab_img = rgb_to_lab_f32(rgb_u8)
     n_s = int(slic_lbl.max())
-    flat_s = slic_lbl.ravel()
     ys_all, xs_all = np.nonzero(slic_lbl)
     ids_all = slic_lbl[ys_all, xs_all]
     order = np.argsort(ids_all, kind="stable")
@@ -1908,46 +1813,34 @@ def photo_oversegment_and_merge(orig_rgb, fg, grad_map, sal_map,
     bounds = np.searchsorted(ids_s, np.arange(n_s + 2))
 
     comp = slic_lbl.copy()
-    next_id = n_s + 1
-    n_splits = 0
-
+    next_id, n_splits = n_s + 1, 0
     for sid in range(1, n_s + 1):
         a_i, b_i = bounds[sid], bounds[sid + 1]
         cnt = b_i - a_i
         if cnt < 28:
             continue
-        ly = ys_s[a_i:b_i]
-        lx = xs_s[a_i:b_i]
+        ly, lx = ys_s[a_i:b_i], xs_s[a_i:b_i]
         px_lab = lab_img[ly, lx]
         mean_l = px_lab.mean(axis=0)
         rms = float(np.sqrt(((px_lab - mean_l) ** 2).mean()))
-        # Lower split threshold in high-saliency areas (eyes, face, chains!)
-        s_val = float(sal_map[ly, lx].mean())
-        eff_thresh = subsplit_rms / math.sqrt(max(s_val / 1.8, 0.7))
+        eff_thresh = subsplit_rms / math.sqrt(max(float(sal_map[ly, lx].mean()) / 1.8, 0.7))
         if rms < eff_thresh:
             continue
 
         k_sub = 3 if (rms > eff_thresh * 1.9 and cnt >= 90) else 2
-        # Fast 1D PCA / 2-or-3-means in Lab
-        # Initialize centers along principal color axis for deterministic speed!
         centered = px_lab - mean_l
-        cov = centered.T @ centered
-        _, evecs = np.linalg.eigh(cov)
+        _, evecs = np.linalg.eigh(centered.T @ centered)
         pc1 = centered @ evecs[:, -1]
-        qs = np.linspace(0.2, 0.8, k_sub)
-        pcts = np.percentile(pc1, qs * 100.0)
+        pcts = np.percentile(pc1, np.linspace(0.2, 0.8, k_sub) * 100.0)
         c_sub = np.stack([px_lab[np.argmin(np.abs(pc1 - p))] for p in pcts], axis=0)
         for _ in range(6):
-            d2 = ((px_lab[:, None, :] - c_sub[None, :, :]) ** 2).sum(axis=2)
-            sub_l = d2.argmin(axis=1)
+            sub_l = ((px_lab[:, None, :] - c_sub[None, :, :]) ** 2).sum(axis=2).argmin(axis=1)
             for j in range(k_sub):
                 mj = sub_l == j
                 if mj.any():
                     c_sub[j] = px_lab[mj].mean(axis=0)
 
-        # Assign connected components of sub_l inside bbox
-        x0, x1 = int(lx.min()), int(lx.max())
-        y0, y1 = int(ly.min()), int(ly.max())
+        x0, x1, y0, y1 = int(lx.min()), int(lx.max()), int(ly.min()), int(ly.max())
         sub_grid = np.full((y1 - y0 + 1, x1 - x0 + 1), -1, dtype=np.int32)
         sub_grid[ly - y0, lx - x0] = sub_l
         first_used = False
@@ -1963,165 +1856,70 @@ def photo_oversegment_and_merge(orig_rgb, fg, grad_map, sal_map,
                     next_id += 1
         n_splits += 1
 
-    # Compact IDs cleanly
-    uniq = np.unique(comp)
-    uniq = uniq[uniq > 0]
-    remap = np.zeros(next_id, dtype=np.int32)
-    for nid, oid in enumerate(uniq, start=1):
-        remap[oid] = nid
-    comp = remap[comp]
-    n_init = len(uniq) + 1
+    comp, n_reg_tmp = compact_labels(comp, np.arange(next_id, dtype=np.int32), next_id)
+    n_init = n_reg_tmp + 1
     t2 = time.time()
 
-    # Compute initial region stats + saliency + adjacency
-    flat = comp.ravel()
-    area = np.bincount(flat, minlength=n_init).astype(np.float64)
     orig_flat = orig_rgb.reshape(-1, 3).astype(np.float64)
-    rgb_sum = np.stack([np.bincount(flat, weights=orig_flat[:, j], minlength=n_init) for j in range(3)], axis=1)
-    mean_rgb = rgb_sum / np.maximum(area, 1.0)[:, None]
-    mean_lab = rgb_list_to_lab(mean_rgb)
-    sal_sum = np.bincount(flat, weights=sal_map.ravel().astype(np.float64), minlength=n_init)
-    mean_sal = sal_sum / np.maximum(area, 1.0)
+    area, rgb_sum, mean_rgb, mean_lab = compute_region_stats(comp, orig_flat, n_init)
+    flat = comp.ravel()
+    mean_sal = np.bincount(flat, weights=sal_map.ravel().astype(np.float64), minlength=n_init) / np.maximum(area, 1.0)
 
-    # M is symmetric and M00 is the area: six moments, nine RGB
-    # cross-moments and one squared norm. All sums use double precision.
-    x = (np.arange(W) + .5) * (2 / W) - 1
-    y = (np.arange(H) + .5) * (2 / H) - 1
-    x, y = np.tile(x, H), np.repeat(y, W)
+    x = np.tile((np.arange(W) + 0.5) * (2 / W) - 1, H)
+    y = np.repeat((np.arange(H) + 0.5) * (2 / H) - 1, W)
+
     def sums(values):
         return np.bincount(flat, weights=values, minlength=n_init)
+
     stats = np.column_stack([
-        area, sums(x), sums(y), sums(x*x), sums(x*y), sums(y*y),
-        rgb_sum, *[sums(t*c) for t in (x, y) for c in orig_flat.T],
-        sums(np.einsum("ij,ij->i", orig_flat, orig_flat))
+        area, sums(x), sums(y), sums(x * x), sums(x * y), sums(y * y),
+        rgb_sum, *[sums(t * c) for t in (x, y) for c in orig_flat.T],
+        sums(np.einsum("ij,ij->i", orig_flat, orig_flat)),
     ])
     del x, y
 
     def plane_sse(row):
-        # Eliminate the intercept (Schur complement) from the ridge
-        # system. Scalar arithmetic avoids a LAPACK call per heap edge.
-        n, x, y, xx, xy, yy, r, g, b, xr, xg, xb, yr, yg, yb, e = row.tolist()
+        n, x_, y_, xx, xy, yy, r, g, b, xr, xg, xb, yr, yg, yb, e = row.tolist()
         ridge = 1e-10
         inv = 1 / (n + ridge)
-        a, d, c = xx + ridge - x*x*inv, yy + ridge - y*y*inv, xy - x*y*inv
-        xr, xg, xb = xr-x*r*inv, xg-x*g*inv, xb-x*b*inv
-        yr, yg, yb = yr-y*r*inv, yg-y*g*inv, yb-y*b*inv
-        # Pivot before eliminating the second coordinate. Directly using
-        # the determinant loses precision on thin or two-pixel components.
+        a, d, c = xx + ridge - x_ * x_ * inv, yy + ridge - y_ * y_ * inv, xy - x_ * y_ * inv
+        xr, xg, xb = xr - x_ * r * inv, xg - x_ * g * inv, xb - x_ * b * inv
+        yr, yg, yb = yr - y_ * r * inv, yg - y_ * g * inv, yb - y_ * b * inv
         if d > a:
             a, d = d, a
             xr, xg, xb, yr, yg, yb = yr, yg, yb, xr, xg, xb
         pivot = c / max(a, ridge)
-        yr, yg, yb = yr-pivot*xr, yg-pivot*xg, yb-pivot*xb
-        explained = ((xr*xr+xg*xg+xb*xb) / max(a, ridge)
-                     + (yr*yr+yg*yg+yb*yb) / max(d-c*pivot, ridge))
-        return max(0., e - (r*r+g*g+b*b)*inv - explained)
+        yr, yg, yb = yr - pivot * xr, yg - pivot * xg, yb - pivot * xb
+        explained = ((xr * xr + xg * xg + xb * xb) / max(a, ridge)
+                     + (yr * yr + yg * yg + yb * yb) / max(d - c * pivot, ridge))
+        return max(0.0, e - (r * r + g * g + b * b) * inv - explained)
 
     errors = np.array([plane_sse(row) for row in stats])
-    generation = [0]*n_init
-    adj_len = defaultdict(dict)
-    adj_grad = defaultdict(dict)
+    generation = [0] * n_init
+    adj_len, adj_grad = build_rag_adjacency(comp, grad_map, n_init)
 
-    a1, b1 = comp[:, :-1], comp[:, 1:]
-    sel1 = (a1 > 0) & (b1 > 0) & (a1 != b1)
-    g1 = 0.5 * (grad_map[:, :-1][sel1] + grad_map[:, 1:][sel1])
-    u1 = np.minimum(a1[sel1], b1[sel1]).astype(np.int64)
-    v1 = np.maximum(a1[sel1], b1[sel1]).astype(np.int64)
-
-    a2, b2 = comp[:-1, :], comp[1:, :]
-    sel2 = (a2 > 0) & (b2 > 0) & (a2 != b2)
-    g2 = 0.5 * (grad_map[:-1, :][sel2] + grad_map[1:, :][sel2])
-    u2 = np.minimum(a2[sel2], b2[sel2]).astype(np.int64)
-    v2 = np.maximum(a2[sel2], b2[sel2]).astype(np.int64)
-
-    u_all = np.concatenate([u1, u2])
-    v_all = np.concatenate([v1, v2])
-    g_all = np.concatenate([g1, g2])
-    keys = u_all * n_init + v_all
-
-    ord_k = np.argsort(keys)
-    keys_s = keys[ord_k]
-    g_s = g_all[ord_k]
-    uniq_k, start_idx, counts = np.unique(keys_s, return_index=True, return_counts=True)
-    grad_sums = np.add.reduceat(g_s, start_idx)
-
-    for k, cnt, gs in zip(uniq_k.tolist(), counts.tolist(), grad_sums.tolist()):
-        uu = k // n_init
-        vv = k % n_init
-        adj_len[uu][vv] = cnt
-        adj_len[vv][uu] = cnt
-        adj_grad[uu][vv] = gs
-        adj_grad[vv][uu] = gs
-
-    # Step 3: affine-error region adjacency graph
     alive = np.ones(n_init, dtype=bool)
     alive[0] = False
     parent = np.arange(n_init, dtype=np.int32)
-    cur_area = area.copy()
-    cur_rgb = mean_rgb.copy()
-    cur_lab = mean_lab.copy()
-    cur_sal = mean_sal.copy()
+    cur_area, cur_rgb, cur_lab, cur_sal = area.copy(), mean_rgb.copy(), mean_lab.copy(), mean_sal.copy()
 
     def merge_pair(u, v):
         stats[u] += stats[v]
         errors[u] = plane_sse(stats[u])
         generation[u] += 1
-        tot = cur_area[u] + cur_area[v]
-        r = (cur_rgb[u, 0] * cur_area[u] + cur_rgb[v, 0] * cur_area[v]) / tot
-        g = (cur_rgb[u, 1] * cur_area[u] + cur_rgb[v, 1] * cur_area[v]) / tot
-        b = (cur_rgb[u, 2] * cur_area[u] + cur_rgb[v, 2] * cur_area[v]) / tot
-        cur_rgb[u, 0], cur_rgb[u, 1], cur_rgb[u, 2] = r, g, b
-        cur_sal[u] = (cur_sal[u] * cur_area[u] + cur_sal[v] * cur_area[v]) / tot
-        cur_area[u] = tot
-        lv, av, bv = rgb1_to_lab_fast(r, g, b)
-        cur_lab[u, 0], cur_lab[u, 1], cur_lab[u, 2] = lv, av, bv
-        parent[v] = u
-        alive[v] = False
-        for w_nb, bl in list(adj_len[v].items()):
-            if w_nb == u or not alive[w_nb]:
-                continue
-            bg = adj_grad[v][w_nb]
-            adj_len[u][w_nb] = adj_len[u].get(w_nb, 0) + bl
-            adj_len[w_nb][u] = adj_len[u][w_nb]
-            adj_grad[u][w_nb] = adj_grad[u].get(w_nb, 0.0) + bg
-            adj_grad[w_nb][u] = adj_grad[u][w_nb]
-            adj_len[w_nb].pop(v, None)
-            adj_grad[w_nb].pop(v, None)
-        adj_len[u].pop(v, None)
-        adj_grad[u].pop(v, None)
-        adj_len[v].clear()
-        adj_grad[v].clear()
+        au, av_, tot = merge_rag_nodes(u, v, cur_area, cur_rgb, cur_lab, parent, alive, adj_len, adj_grad)
+        cur_sal[u] = (cur_sal[u] * au + cur_sal[v] * av_) / tot
 
-    # Absorb tiny <5px noise dust
-    tiny_ids = [i for i in range(1, n_init) if cur_area[i] < 5]
-    tiny_ids.sort(key=lambda i: cur_area[i])
-    for v in tiny_ids:
-        if not alive[v] or not adj_len[v]:
-            continue
-        best_u, best_s = None, 1e18
-        lv, av, bv = cur_lab[v, 0], cur_lab[v, 1], cur_lab[v, 2]
-        for u_nb, bl in adj_len[v].items():
-            if not alive[u_nb]:
-                continue
-            de = math.sqrt((lv - cur_lab[u_nb, 0]) ** 2 + (av - cur_lab[u_nb, 1]) ** 2 + (bv - cur_lab[u_nb, 2]) ** 2)
-            s = (de + 1.0) / math.sqrt(bl + 0.5)
-            if s < best_s:
-                best_s = s
-                best_u = u_nb
-        if best_u is not None:
-            merge_pair(best_u, v)
+    absorb_tiny_regions(n_init, 5, cur_area, cur_lab, alive, adj_len, merge_pair)
 
     def pair_cost(u, v):
         bl = adj_len[u][v]
         mean_g = adj_grad[u][v] / max(bl, 1)
-        delta = max(0., plane_sse(stats[u]+stats[v]) - errors[u] - errors[v])
-        edge_factor = .62 + min(3., (mean_g/8)**1.3)
-        sal_factor = max(cur_sal[u], cur_sal[v]) ** .48
-        return delta * edge_factor * sal_factor / (bl + 3)**.28
+        delta = max(0.0, plane_sse(stats[u] + stats[v]) - errors[u] - errors[v])
+        return delta * (0.62 + min(3.0, (mean_g / 8) ** 1.3)) * (max(cur_sal[u], cur_sal[v]) ** 0.48) / (bl + 3) ** 0.28
 
-    heap = []
-    ctr = itertools.count()
-    n_alive = int(alive.sum())
+    heap, ctr, n_alive = [], itertools.count(), int(alive.sum())
+
     def enqueue(u, v):
         heapq.heappush(heap, (pair_cost(u, v), next(ctr), u, v, generation[u], generation[v]))
 
@@ -2135,9 +1933,7 @@ def photo_oversegment_and_merge(orig_rgb, fg, grad_map, sal_map,
         if not (alive[u] and alive[v]) or gu != generation[u] or gv != generation[v]:
             continue
         if n_alive <= target_regions:
-            # Below target_regions, keep collapsing ONLY near-exact affine planes (e.g. pure gradients/flat walls)
-            delta = max(0.0, plane_sse(stats[u] + stats[v]) - errors[u] - errors[v])
-            if delta > 1.2 * (cur_area[u] + cur_area[v]):
+            if max(0.0, plane_sse(stats[u] + stats[v]) - errors[u] - errors[v]) > 1.2 * (cur_area[u] + cur_area[v]):
                 break
         if cur_area[u] < cur_area[v]:
             u, v = v, u
@@ -2145,125 +1941,65 @@ def photo_oversegment_and_merge(orig_rgb, fg, grad_map, sal_map,
         n_alive -= 1
         for w_nb in adj_len[u]:
             if alive[w_nb]:
-                a_id, b_id = (u, w_nb) if u < w_nb else (w_nb, u)
-                enqueue(a_id, b_id)
+                enqueue(min(u, w_nb), max(u, w_nb))
 
-    root = np.arange(n_init, dtype=np.int32)
-    for i in range(1, n_init):
-        j = i
-        while parent[j] != j:
-            j = parent[j]
-        root[i] = j
-
-    lmap = root[comp]
-    uniq_ids = np.unique(lmap)
-    uniq_ids = uniq_ids[uniq_ids > 0]
-    remap2 = np.zeros(n_init, dtype=np.int32)
-    for nid, oid in enumerate(uniq_ids, start=1):
-        remap2[oid] = nid
-    lmap = remap2[lmap]
-
-    n_reg = len(uniq_ids)
-    flat = lmap.ravel()
-    r_area = np.bincount(flat, minlength=n_reg + 1).astype(np.float64)
-    r_rgb = np.stack(
-        [np.bincount(flat, weights=orig_flat[:, j], minlength=n_reg + 1) for j in range(3)], axis=1
-    ) / np.maximum(r_area, 1.0)[:, None]
+    lmap, n_reg = compact_labels(comp, parent, n_init)
+    r_area, _, r_rgb, _ = compute_region_stats(lmap, orig_flat, n_reg + 1)
     t3 = time.time()
     print(f"    (photo seg: slic={t1-t0:.1f}s, subsplit={t2-t1:.1f}s [{n_splits} splits -> {n_init-1}], rag={t3-t2:.1f}s -> {n_reg})", flush=True)
     return lmap, n_reg, r_area, r_rgb
 
 
 def smooth_photo_chains(chains, orig_rgb, region_colors, has_transparency, alpha_1x, grad_map):
-    """Smooth planar crack chains for continuous-tone photos (zero stair-stepping, crisp edges)."""
     offs = np.array([-0.8, -0.4, 0.0, 0.4, 0.8], dtype=np.float64)
     for ch in chains:
         pts0 = ch["pts"]
         n = len(pts0)
-        if n <= 2:
+        if n <= 2 or ((not has_transparency) and ch["lo"] == 0):
             ch["spts"] = pts0.copy()
             continue
-        closed = ch["closed"]
-        lo, hi = ch["lo"], ch["hi"]
+        closed, lo, hi = ch["closed"], ch["lo"], ch["hi"]
 
-        # Keep image-border chains razor-straight along canvas edges!
-        H, W = orig_rgb.shape[:2]
-        if (not has_transparency) and lo == 0:
-            ch["spts"] = pts0.copy()
-            continue
-
-        gradients = _bilinear_sample(grad_map, pts0[:, 0]-.5, pts0[:, 1]-.5)
-        mean_grad = gradients.mean()
-        if lo and mean_grad < 4.5 and n >= 8:
+        gradients = _bilinear_sample(grad_map, pts0[:, 0] - 0.5, pts0[:, 1] - 0.5)
+        if lo and gradients.mean() < 4.5 and n >= 8:
             ch["soft"] = True
-            pts = _taubin_pass(pts0, pts0, closed, 14, .48, -.16, 2.2)
+            pts = _taubin_pass(pts0, pts0, closed, 14, 0.48, -0.16, 2.2)
             if n > 25:
-                # Fair long smooth runs over a superpixel radius, protecting
-                # junctions and locally strong edges on a mixed contour.
-                sigma = min(n/9, 12)
-                soft = cv2.GaussianBlur(pts, (1,0), sigma)
-                t = np.linspace(0,1,n)[:,None]
-                if closed:
-                    soft[-1] = soft[0] = .5*(soft[0]+soft[-1])
-                else:
-                    soft += (1-t)*(pts[0]-soft[0])+t*(pts[-1]-soft[-1])
-                strength = cv2.GaussianBlur(gradients[:,None], (1,0), 2)
-                blend = np.clip((5-strength)/3,0,1)
-                pts += blend*(soft-pts)
+                soft = _circular_gaussian_blur(pts, min(n / 9, 12), closed)
+                if not closed:
+                    t = np.linspace(0, 1, n)[:, None]
+                    soft += (1 - t) * (pts[0] - soft[0]) + t * (pts[-1] - soft[-1])
+                strength = _circular_gaussian_blur(gradients, 2, closed)
+                blend = np.clip((5 - strength) / 3, 0, 1)[:, None]
+                pts += blend * (soft - pts)
                 if closed:
                     pts[-1] = pts[0]
             ch["spts"] = pts
             continue
-        n_sm = 3 if n < 18 else 7
-        pts = _taubin_pass(pts0, pts0, closed, n_iter=n_sm, lam=0.44, mu=-0.46, max_disp=0.65)
 
+        pts = _taubin_pass(pts0, pts0, closed, n_iter=(3 if n < 18 else 7), lam=0.44, mu=-0.46, max_disp=0.65)
         if lo == 0 and has_transparency:
-            p = pts[:-1] if closed else pts[1:-1]
-            tang = (np.roll(p, -1, axis=0) - np.roll(p, 1, axis=0)) if closed else (pts[2:] - pts[:-2])
-            tlen = np.hypot(tang[:, 0], tang[:, 1])
-            nx = np.where(tlen > 1e-6, -tang[:, 1] / np.maximum(tlen, 1e-6), 0.0)
-            ny = np.where(tlen > 1e-6, tang[:, 0] / np.maximum(tlen, 1e-6), 0.0)
+            p, nx, ny = _chain_normals(pts, closed)
             px, py = p[:, 0] - 0.5, p[:, 1] - 0.5
             vals = np.stack([_bilinear_sample(alpha_1x, px + s * nx, py + s * ny) for s in offs], axis=1)
-            v = vals - 127.5
-            shift = np.zeros(len(p), dtype=np.float64)
-            for k in range(len(offs) - 1):
-                s0, s1 = offs[k], offs[k + 1]
-                v0, v1 = v[:, k], v[:, k + 1]
-                cross = (v0 <= 0.0) & (v1 >= 0.0) & ((v1 - v0) > 10.0)
-                cand = s0 + (-v0 / np.maximum(v1 - v0, 1e-6)) * (s1 - s0)
-                better = cross & ((shift == 0.0) | (np.abs(cand) < np.abs(shift)))
-                shift = np.where(better, cand, shift)
+            shift = _find_crossing_shift(vals, 127.5, 10.0, offs)
             p_new = p + np.clip(shift, -0.55, 0.55)[:, None] * np.stack([nx, ny], axis=1)
             if closed:
                 pts = np.vstack([p_new, p_new[0:1]])
             else:
                 pts[1:-1] = p_new
         elif lo > 0 and hi > 0 and n >= 8:
-            # Subpixel 50%-crossing alignment ONLY on strong crisp edges (dRGB > 34)
             c_lo, c_hi = region_colors[lo], region_colors[hi]
             d_vec = c_hi - c_lo
             d2 = float((d_vec * d_vec).sum())
             if d2 > 34.0 ** 2:
-                p = pts[:-1] if closed else pts[1:-1]
-                tang = (np.roll(p, -1, axis=0) - np.roll(p, 1, axis=0)) if closed else (pts[2:] - pts[:-2])
-                tlen = np.hypot(tang[:, 0], tang[:, 1])
-                nx = np.where(tlen > 1e-6, -tang[:, 1] / np.maximum(tlen, 1e-6), 0.0)
-                ny = np.where(tlen > 1e-6, tang[:, 0] / np.maximum(tlen, 1e-6), 0.0)
+                p, nx, ny = _chain_normals(pts, closed)
                 px, py = p[:, 0] - 0.5, p[:, 1] - 0.5
                 t_vals = np.stack([
                     ((_bilinear_sample(orig_rgb, px + s * nx, py + s * ny) - c_lo[None, :]) * d_vec[None, :]).sum(axis=1) / d2
                     for s in offs
                 ], axis=1)
-                v = t_vals - 0.5
-                shift = np.zeros(len(p), dtype=np.float64)
-                for k in range(len(offs) - 1):
-                    s0, s1 = offs[k], offs[k + 1]
-                    v0, v1 = v[:, k], v[:, k + 1]
-                    cross = (v0 <= 0.0) & (v1 >= 0.0) & ((v1 - v0) > 0.12)
-                    cand = s0 + (-v0 / np.maximum(v1 - v0, 1e-6)) * (s1 - s0)
-                    better = cross & ((shift == 0.0) | (np.abs(cand) < np.abs(shift)))
-                    shift = np.where(better, cand, shift)
+                shift = _find_crossing_shift(t_vals, 0.5, 0.12, offs)
                 p_new = p + np.clip(shift, -0.50, 0.50)[:, None] * np.stack([nx, ny], axis=1)
                 p0_sub = pts0[:-1] if closed else pts0[1:-1]
                 delta = p_new - p0_sub
@@ -2274,75 +2010,52 @@ def smooth_photo_chains(chains, orig_rgb, region_colors, has_transparency, alpha
                 else:
                     pts[1:-1] = p_new
                 pts = _taubin_pass(pts, pts, closed, n_iter=3, lam=0.38, mu=-0.40, max_disp=0.28)
-
         ch["spts"] = pts
 
 
 def vectorize_photo_mode(
-    src_path, out_svg, has_transparency,
-    n_slic=5200, target_regions=880,
+    src_or_rgba, out_svg, has_transparency,
+    n_slic=5200, target_regions=880, max_pixels=DEFAULT_MAX_PIXELS, browser=None, page=None,
 ):
     t0 = time.time()
-    rgba0 = np.array(Image.open(src_path).convert("RGBA")).astype(np.float32)
+    rgba0 = (
+        src_or_rgba if isinstance(src_or_rgba, np.ndarray) else load_rgba(src_or_rgba, max_pixels=max_pixels)
+    ).astype(np.float32)
     H, W = rgba0.shape[:2]
     alpha = rgba0[..., 3]
     fg = (alpha >= 127.5) if has_transparency else np.ones((H, W), dtype=bool)
     if not fg.any():
-        os.makedirs(os.path.dirname(os.path.abspath(out_svg)), exist_ok=True)
-        with open(out_svg, "w", encoding="utf-8") as f:
-            f.write(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}"/>')
-        return out_svg
-    orig_rgb = rgba0[..., :3].copy()
-    if has_transparency:
-        opaque = alpha >= 220
-        if not opaque.any():
-            opaque = fg
-        _, nn_idx = cv2.distanceTransformWithLabels(
-            (~opaque).astype(np.uint8), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL
-        )
-        opaque_coords = np.flatnonzero(opaque.ravel())
-        flat_rgb = orig_rgb.reshape(-1, 3)
-        nn_flat = np.clip(nn_idx.ravel() - 1, 0, len(opaque_coords) - 1)
-        orig_rgb = np.where(opaque[..., None], orig_rgb, flat_rgb[opaque_coords[nn_flat]].reshape(H, W, 3))
+        return write_svg(out_svg, W, H, [], "")
 
+    orig_rgb = decontaminate_alpha(rgba0[..., :3], alpha, opaque_thresh=220, fg=fg) if has_transparency else rgba0[..., :3].copy()
     rgb_u8 = np.clip(orig_rgb, 0, 255).astype(np.uint8)
     grad_map = compute_lab_gradient(rgb_u8)
     sal_map = compute_saliency_map(rgb_u8, grad_map)
     t1 = time.time()
     print(f"[P1] Loaded {W}x{H} & computed saliency map in {t1-t0:.2f}s", flush=True)
 
-    # Stage P1: Edge-adhering SLIC + High-Variance Sub-Split + Saliency-Weighted RAG
     lmap, n_reg, area, mean_rgb = photo_oversegment_and_merge(
         orig_rgb, fg, grad_map, sal_map, n_slic=n_slic, target_regions=target_regions,
     )
     t2 = time.time()
 
-    # Stage P2: Planar Smooth Bezier Mesh + Optimal 2D Gradient on EVERY Region
-    chains, stride = extract_planar_graph(lmap)
+    chains, _ = extract_planar_graph(lmap)
     smooth_photo_chains(chains, orig_rgb, mean_rgb, has_transparency, alpha, grad_map)
 
-    region_chains = defaultdict(list)
-    outer_chains = []
-    neighbors = defaultdict(set)
+    region_chains, outer_chains, neighbors = defaultdict(list), [], defaultdict(set)
     for ch in chains:
-        lo, hi = ch["lo"], ch["hi"]
+        lo, hi, spts, closed = ch["lo"], ch["hi"], ch["spts"], ch["closed"]
         neighbors[lo].add(hi)
         neighbors[hi].add(lo)
-        spts = ch["spts"]
-        closed = ch["closed"]
         min_a = min(area[lo] if lo > 0 else 1e12, area[hi] if hi > 0 else 1e12)
-        tol = .96 if ch.get("soft") else (.52 if min_a < 250 else .68)
+        tol = 0.96 if ch.get("soft") else (0.52 if min_a < 250 else 0.68)
         segs_fwd, spt_fwd = fit_chain_segments(spts, closed=closed, tol=tol, corner_angle=48.0, corner_win=6)
         if not segs_fwd:
             continue
         segs_rev, spt_rev = reverse_segments(segs_fwd, spt_fwd)
-        d_start = spts[1] - spts[0]
-        d_end = spts[-1] - spts[-2]
-        ang_s_fwd = math.atan2(d_start[1], d_start[0])
-        ang_e_fwd = math.atan2(d_end[1], d_end[0])
-        ang_s_rev = math.atan2(-d_end[1], -d_end[0])
-        ang_e_rev = math.atan2(-d_start[1], -d_start[0])
-
+        d_start, d_end = spts[1] - spts[0], spts[-1] - spts[-2]
+        ang_s_fwd, ang_e_fwd = math.atan2(d_start[1], d_start[0]), math.atan2(d_end[1], d_end[0])
+        ang_s_rev, ang_e_rev = math.atan2(-d_end[1], -d_end[0]), math.atan2(-d_start[1], -d_start[0])
         if hi > 0:
             region_chains[hi].append((ch["v_start"], ch["v_end"], spt_fwd, segs_fwd, ang_s_fwd, ang_e_fwd, closed, lo))
         if lo > 0:
@@ -2353,130 +2066,76 @@ def vectorize_photo_mode(
     t3 = time.time()
     print(f"[P2] Planar mesh: {len(chains)} chains smoothed & fitted in {t3-t2:.2f}s", flush=True)
 
-    # Precompute bboxes
-    ys_nz, xs_nz = np.nonzero(lmap)
-    ids_nz = lmap[ys_nz, xs_nz]
-    ord_nz = np.argsort(ids_nz, kind="stable")
-    ids_s, ys_s, xs_s = ids_nz[ord_nz], ys_nz[ord_nz], xs_nz[ord_nz]
-    bounds = np.searchsorted(ids_s, np.arange(n_reg + 2))
-
-    # Enclosed children check (parent flows seamlessly underneath!)
-    enclosed_in = {}
-    children_of = defaultdict(list)
-    for rid in range(1, n_reg + 1):
-        nbs = neighbors[rid]
-        if len(nbs) == 1:
-            p = next(iter(nbs))
-            if p > 0 and area[p] > area[rid]:
-                enclosed_in[rid] = p
-                children_of[p].append(rid)
-
-    def nesting_depth(r):
-        d, cur, seen = 0, r, set()
-        while cur in enclosed_in and cur not in seen:
-            seen.add(cur)
-            cur = enclosed_in[cur]
-            d += 1
-        return d
-
+    region_bboxes = compute_region_bboxes(lmap, n_reg)
+    enclosed_in, children_of, nesting_depth = compute_region_hierarchy(n_reg, neighbors, area)
     draw_rids = sorted(range(1, n_reg + 1), key=lambda r: (nesting_depth(r), -area[r]))
     z_rank = {r: idx for idx, r in enumerate(draw_rids)}
 
-    defs = []
-    sil_d = ""
+    defs, sil_d = [], ""
     if has_transparency and outer_chains:
-        sil_cycles = stitch_region_cycles(0, outer_chains)
-        sil_d = segments_to_svg_d(sil_cycles, dec=1)
+        sil_d = segments_to_svg_d(stitch_region_cycles(0, outer_chains), dec=1)
         if sil_d:
             defs.append(f'<clipPath id="sil"><path d="{sil_d}" clip-rule="evenodd"/></clipPath>')
 
-    # Global background fill (exact median color) prevents any subpixel canvas edge bleed
     bg_hex = hex_color(np.median(orig_rgb[fg], axis=0))
     elements = [] if has_transparency else [f'<rect width="{W}" height="{H}" fill="{bg_hex}" transform="scale(4)"/>']
-
-    # Diagnostic prediction before the browser feedback pass.
     canvas = np.zeros((H, W, 3), dtype=np.float32)
-    n_grads = 0
-    n_soft_macro = 0
-    n_soft_fine = 0
+    n_grads = n_soft_macro = n_soft_fine = 0
 
     for rid in draw_rids:
         inc = region_chains.get(rid)
-        s_i, e_i = bounds[rid], bounds[rid + 1]
-        if not inc or e_i <= s_i:
+        if not inc or rid not in region_bboxes:
             continue
-
         filtered_inc = [
             item for item in inc
             if not (item[6] and item[7] > 0 and enclosed_in.get(item[7]) == rid and z_rank[item[7]] > z_rank[rid])
         ]
         cycles = stitch_region_cycles(rid, filtered_inc)
-        # Quarter-pixel integer deltas keep the shared boundaries compact.
         d_str = segments_to_svg_d(cycles, dec=0, units=4)
         if not d_str:
             continue
 
-        x0, x1 = int(xs_s[s_i:e_i].min()), int(xs_s[s_i:e_i].max())
-        y0, y1 = int(ys_s[s_i:e_i].min()), int(ys_s[s_i:e_i].max())
+        x0, y0, x1, y1 = region_bboxes[rid]
         sub_lmap = lmap[y0:y1 + 1, x0:x1 + 1]
         mask_local = (sub_lmap == rid).astype(np.uint8)
-
-        # Compare solid, linear and radial fills in the shared mesh.
         before_d = len(defs)
         fill_str, pred_vals, _ = fit_region_fill(
-            mask_local, orig_rgb, x0, y0, .25, defs,
+            mask_local, orig_rgb, x0, y0, 0.25, defs,
             grad_min_area=160, grad_min_rms=2.1, erode_iter=0,
             lin_ratio=0.94, col_span_min=4.0, use_median_base=False,
         )
-        if len(defs) > before_d:
-            n_grads += 1
+        n_grads += int(len(defs) > before_d)
 
-        # Stage P3 (Pass A): Dual-Scale 3D Soft-Shading & Specular <radialGradient> Overlays
         overlays = []
         if area[rid] >= 400:
             filled_host = mask_local.copy()
             for ch_id in children_of.get(rid, []):
                 if z_rank.get(ch_id, -1) > z_rank[rid]:
                     filled_host[sub_lmap == ch_id] = 1
-            # Scale 1: Macro 3D illumination / body shading (sigma = 16px)
-            ov1, pred_vals = fit_soft_airbrush_overlays(
-                mask_local, filled_host, orig_rgb, grad_map, pred_vals,
-                x0, y0, .25, defs,
-                max_blobs=4, max_attempts=12, min_blob_rgb=8.5,
-                sigma_smooth=16.0, min_valid_px=120, min_sm_ratio=0.42,
-                grad_cut=11.0, mse_improve_req=0.76, reject_dark_smudge=False,
-                return_updated_pred=True,
-            )
-            n_soft_macro += len(ov1)
-            overlays.extend(ov1)
-            # Scale 2: Fine specular sheen & soft blush (sigma = 5px)
-            ov2, pred_vals = fit_soft_airbrush_overlays(
-                mask_local, filled_host, orig_rgb, grad_map, pred_vals,
-                x0, y0, .25, defs,
-                max_blobs=4, max_attempts=12, min_blob_rgb=10.5,
-                sigma_smooth=5.0, min_valid_px=45, min_sm_ratio=0.46,
-                grad_cut=12.0, mse_improve_req=0.72, reject_dark_smudge=False,
-                return_updated_pred=True,
-            )
-            n_soft_fine += len(ov2)
-            overlays.extend(ov2)
+            for mb, ma, mbr, sig, mvp, msr, gc, mir in (
+                (4, 12, 8.5, 16.0, 120, 0.42, 11.0, 0.76),
+                (4, 12, 10.5, 5.0, 45, 0.46, 12.0, 0.72),
+            ):
+                ov, pred_vals = fit_soft_airbrush_overlays(
+                    mask_local, filled_host, orig_rgb, grad_map, pred_vals,
+                    x0, y0, 0.25, defs,
+                    max_blobs=mb, max_attempts=ma, min_blob_rgb=mbr,
+                    sigma_smooth=sig, min_valid_px=mvp, min_sm_ratio=msr,
+                    grad_cut=gc, mse_improve_req=mir, reject_dark_smudge=False,
+                    return_updated_pred=True,
+                )
+                if sig > 10.0:
+                    n_soft_macro += len(ov)
+                else:
+                    n_soft_fine += len(ov)
+                overlays.extend(ov)
 
-        # Accumulate the unantialiased estimate for the structural pass.
         ly, lx = np.nonzero(mask_local)
         canvas[y0 + ly, x0 + lx] = pred_vals.astype(np.float32)
 
         fr_attr = ' fill-rule="evenodd"' if len(cycles) > 1 else ""
-        # A shared .7 px matching stroke limits antialiasing gaps.
         st_attr = f' stroke="{fill_str}"' if rid not in enclosed_in else ""
-
-        if overlays:
-            pid = f"p{rid}"
-            cid = f"c{rid}"
-            defs.append(f'<clipPath id="{cid}"><use href="#{pid}"/></clipPath>')
-            elements.append(f'<path id="{pid}" d="{d_str}" fill="{fill_str}"{st_attr}{fr_attr}/>')
-            elements.append(f'<g clip-path="url(#{cid})">{"".join(overlays)}</g>')
-        else:
-            elements.append(f'<path d="{d_str}" fill="{fill_str}"{st_attr}{fr_attr}/>')
+        emit_region_element(rid, d_str, fill_str, overlays, fr_attr, st_attr, defs, elements)
 
     elements.insert(0, '<g transform="scale(.25)" stroke-width="2.8" stroke-linejoin="round">')
     elements.append('</g>')
@@ -2485,23 +2144,12 @@ def vectorize_photo_mode(
     t4 = time.time()
     print(f"[P3] Structural gradients ({n_grads}) + dual-scale soft shading ({n_soft_macro}+{n_soft_fine}) done in {t4-t3:.2f}s (canvas PSNR={psnr_base:.2f} dB)", flush=True)
 
-    details = refine_svg(orig_rgb, fg, sal_map, defs, elements, sil_d)
+    details = refine_svg(orig_rgb, fg, sal_map, defs, elements, sil_d, browser=browser, page=page)
     t5 = time.time()
     print(f"[P4] {details} residual shapes in {t5-t4:.2f}s", flush=True)
 
-    # Assemble compact pure SVG
-    body = "".join(elements)
-    if sil_d:
-        body = f'<g clip-path="url(#sil)">{body}</g>'
-    defs_s = f"<defs>{''.join(defs)}</defs>" if defs else ""
-    svg = (
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" '
-        f'width="{W}" height="{H}">{defs_s}{body}</svg>'
-    )
-    os.makedirs(os.path.dirname(os.path.abspath(out_svg)), exist_ok=True)
-    with open(out_svg, "w", encoding="utf-8") as f:
-        f.write(svg)
-
+    body = f'<g clip-path="url(#sil)">{"".join(elements)}</g>' if sil_d else "".join(elements)
+    write_svg(out_svg, W, H, defs, body)
     print(
         f"[P5] Built {out_svg}: {os.path.getsize(out_svg)/1024:.1f} KB, "
         f"elements={len(elements)}, grads={n_grads}, soft={n_soft_macro+n_soft_fine}, "
@@ -2512,13 +2160,13 @@ def vectorize_photo_mode(
 
 
 # ============================================================================
-# ENGINE B: Precision Cel-Lineart Engine (Upgraded with Residual Recovery!)
+# ENGINE B: Precision Cel-Lineart Engine
 # ============================================================================
 
 def collinear_aa_unmix(rgb_f32, fg, n_iter=2, step=2, min_contrast=36.0, max_perp=15.0):
     img = rgb_f32.copy()
     H, W = img.shape[:2]
-    dirs = [(0, step), (step, 0), (step, step), (step, -step)]
+    dirs = ((0, step), (step, 0), (step, step), (step, -step))
     pad = step
     for _ in range(n_iter):
         padded = np.pad(img, ((pad, pad), (pad, pad), (0, 0)), mode="edge")
@@ -2534,8 +2182,7 @@ def collinear_aa_unmix(rgb_f32, fg, n_iter=2, step=2, min_contrast=36.0, max_per
             dist = np.sqrt(np.maximum(len2, 1e-6))
             t = ((img - P) * D).sum(axis=-1) / np.maximum(len2, 1e-6)
             perp = np.linalg.norm(img - (P + t[..., None] * D), axis=-1)
-            is_aa = valid & (dist >= min_contrast) & (t > 0.06) & (t < 0.94) & (perp <= max_perp)
-            score = np.where(is_aa, dist, 0.0)
+            score = np.where(valid & (dist >= min_contrast) & (t > 0.06) & (t < 0.94) & (perp <= max_perp), dist, 0.0)
             better = score > best_score
             if better.any():
                 snap = np.where((t < 0.5)[..., None], P, Q)
@@ -2546,56 +2193,46 @@ def collinear_aa_unmix(rgb_f32, fg, n_iter=2, step=2, min_contrast=36.0, max_per
 
 
 def vectorize_cel_mode(
-    src_path, out_svg, has_transparency,
+    src_or_rgba, out_svg, has_transparency,
     scale=2.0, K=48, target_regions=395, min_region_px=24,
     edge_power=1.65, tol_outer=0.38, tol_interior=0.50, tol_small=0.34,
+    max_pixels=DEFAULT_MAX_PIXELS,
 ):
     t0 = time.time()
-    rgba0 = np.array(Image.open(src_path).convert("RGBA")).astype(np.float32)
+    rgba0 = (
+        src_or_rgba if isinstance(src_or_rgba, np.ndarray) else load_rgba(src_or_rgba, max_pixels=max_pixels)
+    ).astype(np.float32)
     h0, w0 = rgba0.shape[:2]
+    if max_pixels and (w0 * scale) * (h0 * scale) > max_pixels * 2:
+        scale = max(1.0, math.sqrt((max_pixels * 2) / max(1, w0 * h0)))
     W, H = int(round(w0 * scale)), int(round(h0 * scale))
     a0 = rgba0[..., 3:4] / 255.0
 
     premul = cv2.resize(rgba0[..., :3] * a0, (W, H), interpolation=cv2.INTER_LANCZOS4)
     alpha = np.clip(cv2.resize(rgba0[..., 3], (W, H), interpolation=cv2.INTER_LANCZOS4), 0, 255)
-    a01 = (alpha / 255.0)[..., None]
-    rgb_un = np.clip(premul / np.maximum(a01, 1e-4), 0, 255)
+    rgb_un = np.clip(premul / np.maximum((alpha / 255.0)[..., None], 1e-4), 0, 255)
 
     fg = (alpha >= 127.5) if has_transparency else np.ones((H, W), dtype=bool)
     if not fg.any():
-        os.makedirs(os.path.dirname(os.path.abspath(out_svg)), exist_ok=True)
-        with open(out_svg, "w", encoding="utf-8") as f:
-            f.write(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w0} {h0}" width="{w0}" height="{h0}"/>')
+        write_svg(out_svg, w0, h0, [], "")
         print(f"[C4] Built empty SVG {out_svg} (0 foreground px)", flush=True)
         return out_svg
 
-    opaque = alpha >= 225
-    if not opaque.any():
-        opaque = fg
-    _, nn_idx = cv2.distanceTransformWithLabels(
-        (~opaque).astype(np.uint8), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL
-    )
-    opaque_coords = np.flatnonzero(opaque.ravel())
-    flat_un = rgb_un.reshape(-1, 3)
-    nn_flat = np.clip(nn_idx.ravel() - 1, 0, len(opaque_coords) - 1)
-    orig_rgb = np.where(opaque[..., None], rgb_un, flat_un[opaque_coords[nn_flat]].reshape(H, W, 3)).astype(np.float32)
+    orig_rgb = decontaminate_alpha(rgb_un, alpha, opaque_thresh=225, fg=fg)
     t1 = time.time()
     print(f"[C1] Preprocessed {W}x{H} in {t1-t0:.2f}s", flush=True)
 
-    # Stage C2: AA Unmix + Weighted Lab K-Means++ + Boundary-Gradient RAG
     sm = cv2.bilateralFilter(orig_rgb.astype(np.uint8), 5, 15, 5).astype(np.float32)
-    seg_rgb = collinear_aa_unmix(sm, fg, n_iter=2, step=2, min_contrast=36.0, max_perp=15.0)
-    seg_rgb = collinear_aa_unmix(seg_rgb, fg, n_iter=1, step=1, min_contrast=36.0, max_perp=15.0)
-    seg_u8 = np.clip(seg_rgb, 0, 255).astype(np.uint8)
+    seg_rgb = collinear_aa_unmix(sm, fg, n_iter=2, step=2)
+    seg_rgb = collinear_aa_unmix(seg_rgb, fg, n_iter=1, step=1)
     grad_map = compute_lab_gradient(sm.astype(np.uint8))
 
-    lab_seg = rgb_to_lab_f32(seg_u8)
+    lab_seg = rgb_to_lab_f32(np.clip(seg_rgb, 0, 255).astype(np.uint8))
     pts_lab = lab_seg[fg]
     L, a_ch, b_ch = pts_lab[:, 0], pts_lab[:, 1], pts_lab[:, 2]
-    chroma = np.hypot(a_ch, b_ch)
     w = (
         1.0 + 3.0 * (L < 38) + 6.5 * ((a_ch > 14) & (L < 85))
-        + 6.0 * ((b_ch > 18) & (L > 65)) + 2.5 * (chroma > 16)
+        + 6.0 * ((b_ch > 18) & (L > 65)) + 2.5 * (np.hypot(a_ch, b_ch) > 16)
         + 2.2 * ((L >= 38) & (L < 85)) + 1.6 * (L > 96.5)
     )
     rng = np.random.default_rng(42)
@@ -2624,7 +2261,6 @@ def vectorize_cel_mode(
 
     qmap = np.full((H, W), -1, dtype=np.int32)
     qmap[fg] = labels_fg
-
     for _ in range(2):
         up = np.pad(qmap[:-1, :], ((1, 0), (0, 0)), constant_values=-1)
         dn = np.pad(qmap[1:, :], ((0, 1), (0, 0)), constant_values=-1)
@@ -2640,95 +2276,30 @@ def vectorize_cel_mode(
         cand = np.where(m_ud, up, np.where(m_dl, dn, np.where(m_lr, lf, np.where(up >= 0, up, np.where(lf >= 0, lf, np.where(dn >= 0, dn, rt))))))
         qmap = np.where(iso & (cand >= 0), cand, qmap)
 
-    comp = np.zeros((H, W), dtype=np.int32)
-    offset = 1
+    comp, offset = np.zeros((H, W), dtype=np.int32), 1
     for c in range(K_eff):
         n_cc, cc = cv2.connectedComponents((qmap == c).astype(np.uint8), connectivity=4)
-        if n_cc <= 1:
-            continue
-        m = cc > 0
-        comp[m] = cc[m] + offset - 1
-        offset += n_cc - 1
+        if n_cc > 1:
+            m = cc > 0
+            comp[m] = cc[m] + offset - 1
+            offset += n_cc - 1
     n_init = int(comp.max()) + 1
 
-    flat = comp.ravel()
-    area = np.bincount(flat, minlength=n_init).astype(np.float64)
     orig_flat = orig_rgb.reshape(-1, 3).astype(np.float64)
-    rgb_sum = np.stack([np.bincount(flat, weights=orig_flat[:, j], minlength=n_init) for j in range(3)], axis=1)
-    mean_rgb = rgb_sum / np.maximum(area, 1.0)[:, None]
-    mean_lab = rgb_list_to_lab(mean_rgb)
-    is_dark = mean_lab[:, 0] < 36.0
-
-    adj_len = defaultdict(dict)
-    adj_grad = defaultdict(dict)
-    a1, b1 = comp[:, :-1], comp[:, 1:]
-    sel1 = (a1 > 0) & (b1 > 0) & (a1 != b1)
-    g1 = 0.5 * (grad_map[:, :-1][sel1] + grad_map[:, 1:][sel1])
-    u1, v1 = np.minimum(a1[sel1], b1[sel1]).astype(np.int64), np.maximum(a1[sel1], b1[sel1]).astype(np.int64)
-    a2, b2 = comp[:-1, :], comp[1:, :]
-    sel2 = (a2 > 0) & (b2 > 0) & (a2 != b2)
-    g2 = 0.5 * (grad_map[:-1, :][sel2] + grad_map[1:, :][sel2])
-    u2, v2 = np.minimum(a2[sel2], b2[sel2]).astype(np.int64), np.maximum(a2[sel2], b2[sel2]).astype(np.int64)
-    keys = np.concatenate([u1, u2]) * n_init + np.concatenate([v1, v2])
-    g_all = np.concatenate([g1, g2])
-    ord_k = np.argsort(keys)
-    uniq_k, start_idx, counts = np.unique(keys[ord_k], return_index=True, return_counts=True)
-    grad_sums = np.add.reduceat(g_all[ord_k], start_idx)
-    for k, cnt, gs in zip(uniq_k.tolist(), counts.tolist(), grad_sums.tolist()):
-        uu, vv = k // n_init, k % n_init
-        adj_len[uu][vv] = adj_len[vv][uu] = cnt
-        adj_grad[uu][vv] = adj_grad[vv][uu] = gs
+    area, _, mean_rgb, mean_lab = compute_region_stats(comp, orig_flat, n_init)
+    adj_len, adj_grad = build_rag_adjacency(comp, grad_map, n_init)
 
     alive = np.ones(n_init, dtype=bool)
     alive[0] = False
     parent = np.arange(n_init, dtype=np.int32)
-    cur_area, cur_rgb, cur_lab, cur_dark = area.copy(), mean_rgb.copy(), mean_lab.copy(), is_dark.copy()
+    cur_area, cur_rgb, cur_lab = area.copy(), mean_rgb.copy(), mean_lab.copy()
+    cur_dark = (mean_lab[:, 0] < 36.0).copy()
 
     def merge_pair(u, v):
-        tot = cur_area[u] + cur_area[v]
-        r = (cur_rgb[u, 0] * cur_area[u] + cur_rgb[v, 0] * cur_area[v]) / tot
-        g = (cur_rgb[u, 1] * cur_area[u] + cur_rgb[v, 1] * cur_area[v]) / tot
-        b = (cur_rgb[u, 2] * cur_area[u] + cur_rgb[v, 2] * cur_area[v]) / tot
-        cur_rgb[u, 0], cur_rgb[u, 1], cur_rgb[u, 2] = r, g, b
-        cur_area[u] = tot
-        lv, av, bv = rgb1_to_lab_fast(r, g, b)
-        cur_lab[u, 0], cur_lab[u, 1], cur_lab[u, 2] = lv, av, bv
-        cur_dark[u] = lv < 36.0
-        parent[v] = u
-        alive[v] = False
-        for w_nb, bl in list(adj_len[v].items()):
-            if w_nb == u or not alive[w_nb]:
-                continue
-            bg = adj_grad[v][w_nb]
-            adj_len[u][w_nb] = adj_len[w_nb][u] = adj_len[u].get(w_nb, 0) + bl
-            adj_grad[u][w_nb] = adj_grad[w_nb][u] = adj_grad[u].get(w_nb, 0.0) + bg
-            adj_len[w_nb].pop(v, None)
-            adj_grad[w_nb].pop(v, None)
-        adj_len[u].pop(v, None)
-        adj_grad[u].pop(v, None)
-        adj_len[v].clear()
-        adj_grad[v].clear()
+        merge_rag_nodes(u, v, cur_area, cur_rgb, cur_lab, parent, alive, adj_len, adj_grad)
+        cur_dark[u] = cur_lab[u, 0] < 36.0
 
-    tiny_ids = sorted([i for i in range(1, n_init) if cur_area[i] < min_region_px], key=lambda i: cur_area[i])
-    for v in tiny_ids:
-        if not alive[v] or not adj_len[v]:
-            continue
-        best_u, best_s, min_de = None, 1e18, 1e18
-        lv, av, bv = cur_lab[v, 0], cur_lab[v, 1], cur_lab[v, 2]
-        for u_nb, bl in adj_len[v].items():
-            if not alive[u_nb]:
-                continue
-            de = math.sqrt((lv - cur_lab[u_nb, 0]) ** 2 + (av - cur_lab[u_nb, 1]) ** 2 + (bv - cur_lab[u_nb, 2]) ** 2)
-            if de < min_de:
-                min_de = de
-            s = (de + 1.0) / math.sqrt(bl + 0.5)
-            if s < best_s:
-                best_s, best_u = s, u_nb
-        # Preserve tiny crisp high-contrast details (e.g. eye corner dots & knot holes >= 10 px at 2x)
-        if cur_area[v] >= 10 and min_de > 26.0:
-            continue
-        if best_u is not None:
-            merge_pair(best_u, v)
+    absorb_tiny_regions(n_init, min_region_px, cur_area, cur_lab, alive, adj_len, merge_pair, preserve_min_px=10, preserve_de=26.0)
 
     def pair_cost(u, v):
         bl = adj_len[u][v]
@@ -2736,84 +2307,61 @@ def vectorize_cel_mode(
         dl, da, db = cur_lab[u, 0] - cur_lab[v, 0], cur_lab[u, 1] - cur_lab[v, 1], cur_lab[u, 2] - cur_lab[v, 2]
         de = math.sqrt(dl * dl + da * da + db * db)
         au, av_ = cur_area[u], cur_area[v]
-        a_min = au if au < av_ else av_
+        a_min = min(au, av_)
         dark_barrier = (
             22.0 if (cur_dark[u] != cur_dark[v]) else
             (0.08 if (cur_dark[u] and (de < 16.0 or (a_min < 600 and de < 28.0))) else
              (3.0 if cur_dark[u] else 1.0))
         )
-        a_eff = (au * av_) / (au + av_)
-        edge_factor = 0.25 + (mean_g / 4.0) ** edge_power
         accent = 1.0
         if a_min < 3000:
-            ch_u = math.hypot(cur_lab[u, 1], cur_lab[u, 2])
-            ch_v = math.hypot(cur_lab[v, 1], cur_lab[v, 2])
+            ch_u, ch_v = math.hypot(cur_lab[u, 1], cur_lab[u, 2]), math.hypot(cur_lab[v, 1], cur_lab[v, 2])
             if mean_g > 3.8 and (abs(da) > 6.0 or abs(ch_u - ch_v) > 6.5 or abs(dl) > 9.0):
                 accent = 4.5
             if (len(adj_len[u]) == 1 or len(adj_len[v]) == 1) and mean_g > 3.4 and de > 5.8:
                 accent *= 2.5
         border_discount = (1.0 + 0.85 * math.log1p(bl) / 2.5) if a_min < 200 else 1.0
-        return ((a_eff ** 0.70) * (de ** 1.75) * edge_factor * dark_barrier * accent) / border_discount
+        return (((au * av_) / (au + av_)) ** 0.70) * (de ** 1.75) * (0.25 + (mean_g / 4.0) ** edge_power) * dark_barrier * accent / border_discount
 
-    # Phase 1: Eliminate jagged noise coastlines inside smooth gradient fills!
-    # Any adjacent non-dark pair with low boundary gradient (mean_g < 3.4) and small Lab dE (< 9.0)
-    # is a quantization noise split inside a smooth hair/clothing/skin gradient (NOT a real cel edge!).
-    # Merging these first lets fit_region_fill render them as silky <linearGradient>s with ZERO crumbs!
-    smooth_heap = []
-    ctr = itertools.count()
-    for u in range(1, n_init):
-        if not alive[u] or cur_dark[u]:
-            continue
-        for v, bl in adj_len[u].items():
-            if u < v and alive[v] and (not cur_dark[v]):
-                mg = adj_grad[u][v] / max(bl, 1)
-                dl, da, db = cur_lab[u, 0] - cur_lab[v, 0], cur_lab[u, 1] - cur_lab[v, 1], cur_lab[u, 2] - cur_lab[v, 2]
-                de = math.sqrt(dl * dl + da * da + db * db)
-                if mg < 3.4 and de < 9.0 and abs(da) < 6.0:
-                    heapq.heappush(smooth_heap, (mg * (de + 0.5), next(ctr), u, v))
-    n_alive = int(alive.sum())
-    n_smooth_merged = 0
-    while smooth_heap:
-        _, _, u, v = heapq.heappop(smooth_heap)
-        if not (alive[u] and alive[v]) or v not in adj_len[u] or cur_dark[u] or cur_dark[v]:
-            continue
+    def _smooth_pair(u, v):
         bl = adj_len[u][v]
         mg = adj_grad[u][v] / max(bl, 1)
         dl, da, db = cur_lab[u, 0] - cur_lab[v, 0], cur_lab[u, 1] - cur_lab[v, 1], cur_lab[u, 2] - cur_lab[v, 2]
         de = math.sqrt(dl * dl + da * da + db * db)
-        if mg >= 3.4 or de >= 9.0 or abs(da) >= 6.0:
+        return (mg, de) if (mg < 3.4 and de < 9.0 and abs(da) < 6.0) else None
+
+    smooth_heap, ctr = [], itertools.count()
+    for u in range(1, n_init):
+        if alive[u] and not cur_dark[u]:
+            for v in adj_len[u]:
+                if u < v and alive[v] and not cur_dark[v]:
+                    if (res := _smooth_pair(u, v)) is not None:
+                        heapq.heappush(smooth_heap, (res[0] * (res[1] + 0.5), next(ctr), u, v))
+    n_alive = int(alive.sum())
+    while smooth_heap:
+        _, _, u, v = heapq.heappop(smooth_heap)
+        if not (alive[u] and alive[v]) or v not in adj_len[u] or cur_dark[u] or cur_dark[v]:
+            continue
+        if _smooth_pair(u, v) is None:
             continue
         if cur_area[u] < cur_area[v]:
             u, v = v, u
         merge_pair(u, v)
         n_alive -= 1
-        n_smooth_merged += 1
-        for w_nb, bl_w in adj_len[u].items():
+        for w_nb in adj_len[u]:
             if alive[w_nb] and not cur_dark[w_nb]:
-                mg_w = adj_grad[u][w_nb] / max(bl_w, 1)
-                dl2, da2, db2 = cur_lab[u, 0] - cur_lab[w_nb, 0], cur_lab[u, 1] - cur_lab[w_nb, 1], cur_lab[u, 2] - cur_lab[w_nb, 2]
-                de_w = math.sqrt(dl2 * dl2 + da2 * da2 + db2 * db2)
-                if mg_w < 3.4 and de_w < 9.0 and abs(da2) < 6.0:
-                    a_id, b_id = (u, w_nb) if u < w_nb else (w_nb, u)
-                    heapq.heappush(smooth_heap, (mg_w * (de_w + 0.5), next(ctr), a_id, b_id))
+                if (res := _smooth_pair(u, w_nb)) is not None:
+                    heapq.heappush(smooth_heap, (res[0] * (res[1] + 0.5), next(ctr), min(u, w_nb), max(u, w_nb)))
 
-    # Phase 1.5: Eliminate ultra-thin collinear anti-aliasing slivers clinging to dark outlines!
-    # In rasterized lineart, 1-2px wide mid-gray AA ribbons sandwiched between dark outlines and
-    # light fills survive standard RAG because boundary gradient + dark_barrier inflate their cost.
-    # Detecting thin strips whose RGB lies linearly on the segment [D, L] removes 100% of AA crumbs
-    # while leaving colored creases, highlights, knots, and cel shadows completely untouched!
     def absorb_aa_slivers():
         n_aa = 0
-        for _pass in range(3):
+        for _ in range(3):
             cands = []
             for v in range(1, n_init):
                 if not alive[v] or cur_area[v] > 450 or not adj_len[v]:
                     continue
                 tot_bl = sum(adj_len[v].values())
-                if tot_bl <= 0:
-                    continue
-                thickness_2x = (2.0 * cur_area[v]) / tot_bl
-                if thickness_2x > 4.0:
+                if tot_bl <= 0 or (2.0 * cur_area[v]) / tot_bl > 4.0:
                     continue
                 best_dark, dark_bl, sum_dark_bl = None, 0, 0
                 best_light, light_bl, sum_light_bl = None, 0, 0
@@ -2830,52 +2378,35 @@ def vectorize_cel_mode(
                             light_bl, best_light = bl, nb
                 if best_dark is None:
                     continue
-                # Case 0: Dark-gray AA sliver clinging to an even darker lineart stroke
                 if cur_dark[v]:
                     if cur_lab[v, 0] > cur_lab[best_dark, 0] + 3.5 and cur_area[v] < cur_area[best_dark]:
-                        dl = cur_lab[v, 0] - cur_lab[best_dark, 0]
-                        da = cur_lab[v, 1] - cur_lab[best_dark, 1]
-                        db = cur_lab[v, 2] - cur_lab[best_dark, 2]
-                        if math.sqrt(dl * dl + da * da + db * db) < 28.0:
+                        if math.dist(cur_lab[v], cur_lab[best_dark]) < 28.0:
                             cands.append((cur_area[v], v, best_dark))
                     continue
-                # Case A: Outer-edge or V-crotch mid-gray AA crumb trapped against dark outlines
                 if sum_dark_bl >= 0.55 * tot_bl and cur_area[v] <= 180 and cur_lab[v, 0] < 72.0:
-                    chroma_v = math.hypot(cur_lab[v, 1], cur_lab[v, 2])
-                    if chroma_v < 18.0:
+                    if math.hypot(cur_lab[v, 1], cur_lab[v, 2]) < 18.0:
                         target = best_light if (best_light is not None and cur_lab[v, 0] > 56.0 and sum_light_bl >= 0.25 * tot_bl) else best_dark
                         cands.append((cur_area[v], v, target))
                         continue
-                # Case B: Interior AA ribbon sandwiched between dark outline & light fill
-                if best_light is None:
+                if best_light is None or sum_dark_bl < 0.20 * tot_bl or sum_light_bl < 0.20 * tot_bl:
                     continue
-                if sum_dark_bl < 0.20 * tot_bl or sum_light_bl < 0.20 * tot_bl:
+                D, L_, C = cur_rgb[best_dark], cur_rgb[best_light], cur_rgb[v]
+                V = L_ - D
+                vlen2 = float(np.dot(V, V))
+                if vlen2 < 2500.0:
                     continue
-                D = cur_rgb[best_dark]
-                L = cur_rgb[best_light]
-                C = cur_rgb[v]
-                V = L - D
-                vlen2 = float(V[0] * V[0] + V[1] * V[1] + V[2] * V[2])
-                if vlen2 < 50.0 ** 2:
-                    continue
-                t_proj = float((C[0] - D[0]) * V[0] + (C[1] - D[1]) * V[1] + (C[2] - D[2]) * V[2]) / vlen2
-                if not (0.02 <= t_proj <= 0.96):
-                    continue
-                proj = D + t_proj * V
-                perp = math.sqrt(float(((C - proj) ** 2).sum()))
-                if perp <= 22.0:
-                    target = best_dark if t_proj < 0.46 else best_light
-                    cands.append((cur_area[v], v, target))
+                t_proj = float(np.dot(C - D, V)) / vlen2
+                if 0.02 <= t_proj <= 0.96 and math.sqrt(float(((C - (D + t_proj * V)) ** 2).sum())) <= 22.0:
+                    cands.append((cur_area[v], v, best_dark if t_proj < 0.46 else best_light))
             if not cands:
                 break
             cands.sort(key=lambda x: x[0])
             merged_this = 0
             for _, v, target in cands:
-                if not alive[v] or not alive[target] or target not in adj_len[v]:
-                    continue
-                merge_pair(target, v)
-                n_aa += 1
-                merged_this += 1
+                if alive[v] and alive[target] and target in adj_len[v]:
+                    merge_pair(target, v)
+                    n_aa += 1
+                    merged_this += 1
             if merged_this == 0:
                 break
         return n_aa
@@ -2883,14 +2414,12 @@ def vectorize_cel_mode(
     n_aa_pre = absorb_aa_slivers()
     n_alive = int(alive.sum())
 
-    # Phase 2: Standard Boundary-Gradient RAG down to clean target_regions
     heap = []
     for u in range(1, n_init):
-        if not alive[u]:
-            continue
-        for v in adj_len[u]:
-            if u < v and alive[v]:
-                heapq.heappush(heap, (pair_cost(u, v), next(ctr), u, v))
+        if alive[u]:
+            for v in adj_len[u]:
+                if u < v and alive[v]:
+                    heapq.heappush(heap, (pair_cost(u, v), next(ctr), u, v))
     while n_alive > target_regions and heap:
         c, _, u, v = heapq.heappop(heap)
         if not (alive[u] and alive[v]) or v not in adj_len[u]:
@@ -2905,109 +2434,59 @@ def vectorize_cel_mode(
         n_alive -= 1
         for w_nb in adj_len[u]:
             if alive[w_nb]:
-                a_id, b_id = (u, w_nb) if u < w_nb else (w_nb, u)
-                heapq.heappush(heap, (pair_cost(a_id, b_id), next(ctr), a_id, b_id))
+                heapq.heappush(heap, (pair_cost(min(u, w_nb), max(u, w_nb)), next(ctr), min(u, w_nb), max(u, w_nb)))
 
-    # Post-RAG sweep: catch any remaining collinear AA slivers + collapse identical-color neighbors
-    # (keeps simple logos/icons minimal while leaving real cel artwork untouched).
     n_aa_post = absorb_aa_slivers()
-    for _id_pass in range(2):
-        id_merges = []
-        for u in range(1, n_init):
-            if not alive[u]:
-                continue
-            for v in adj_len[u]:
-                if u < v and alive[v] and (cur_dark[u] == cur_dark[v]):
-                    dl = cur_lab[u, 0] - cur_lab[v, 0]
-                    da = cur_lab[u, 1] - cur_lab[v, 1]
-                    db = cur_lab[u, 2] - cur_lab[v, 2]
-                    de = math.sqrt(dl * dl + da * da + db * db)
-                    if (cur_dark[u] and de < 9.5) or ((not cur_dark[u]) and de < 2.8):
-                        id_merges.append((de, u, v))
+    for _ in range(2):
+        id_merges = [
+            (math.dist(cur_lab[u], cur_lab[v]), u, v)
+            for u in range(1, n_init) if alive[u]
+            for v in adj_len[u]
+            if u < v and alive[v] and (cur_dark[u] == cur_dark[v])
+            and ((cur_dark[u] and math.dist(cur_lab[u], cur_lab[v]) < 9.5) or ((not cur_dark[u]) and math.dist(cur_lab[u], cur_lab[v]) < 2.8))
+        ]
         if not id_merges:
             break
         id_merges.sort()
         for _, u, v in id_merges:
             if alive[u] and alive[v] and v in adj_len[u] and (cur_dark[u] == cur_dark[v]):
-                if cur_area[u] < cur_area[v]:
-                    u, v = v, u
-                merge_pair(u, v)
+                merge_pair(u if cur_area[u] >= cur_area[v] else v, v if cur_area[u] >= cur_area[v] else u)
 
-    root = np.arange(n_init, dtype=np.int32)
-    for i in range(1, n_init):
-        j = i
-        while parent[j] != j:
-            j = parent[j]
-        root[i] = j
-    lmap = root[comp]
-    uniq_ids = np.unique(lmap)
-    uniq_ids = uniq_ids[uniq_ids > 0]
-    remap = np.zeros(n_init, dtype=np.int32)
-    for nid, oid in enumerate(uniq_ids, start=1):
-        remap[oid] = nid
-    lmap = remap[lmap]
-    n_reg = len(uniq_ids)
-
-    flat = lmap.ravel()
-    r_area = np.bincount(flat, minlength=n_reg + 1).astype(np.float64)
-    r_rgb = np.stack([np.bincount(flat, weights=orig_flat[:, j], minlength=n_reg + 1) for j in range(3)], axis=1) / np.maximum(r_area, 1.0)[:, None]
-    r_lab = rgb_list_to_lab(r_rgb)
+    lmap, n_reg = compact_labels(comp, parent, n_init)
+    r_area, _, r_rgb, r_lab = compute_region_stats(lmap, orig_flat, n_reg + 1)
     r_dark = r_lab[:, 0] < 36.0
     t2 = time.time()
     print(f"[C2] Segmented {n_init-1} -> {n_reg} regions (dark={int(r_dark[1:].sum())}, aa_slivers={n_aa_pre}+{n_aa_post}) in {t2-t1:.2f}s", flush=True)
 
-    # Precompute bboxes & exact dark core colors
-    ys_nz, xs_nz = np.nonzero(lmap)
-    ids_nz = lmap[ys_nz, xs_nz]
-    ord_nz = np.argsort(ids_nz, kind="stable")
-    ids_s, ys_s, xs_s = ids_nz[ord_nz], ys_nz[ord_nz], xs_nz[ord_nz]
-    bounds = np.searchsorted(ids_s, np.arange(n_reg + 2))
-
+    region_bboxes = compute_region_bboxes(lmap, n_reg)
     region_colors = r_rgb.copy()
-    region_bboxes = {}
-    for rid in range(1, n_reg + 1):
-        s_i, e_i = bounds[rid], bounds[rid + 1]
-        if e_i <= s_i:
-            continue
-        x0, x1 = int(xs_s[s_i:e_i].min()), int(xs_s[s_i:e_i].max())
-        y0, y1 = int(ys_s[s_i:e_i].min()), int(ys_s[s_i:e_i].max())
-        region_bboxes[rid] = (x0, y0, x1, y1)
+    for rid, (x0, y0, x1, y1) in region_bboxes.items():
         if r_dark[rid]:
             ml = (lmap[y0:y1 + 1, x0:x1 + 1] == rid).astype(np.uint8)
             er = cv2.erode(ml, np.ones((3, 3), np.uint8), iterations=1)
-            m = er if er.sum() >= 20 else ml
-            my, mx = np.nonzero(m)
+            my, mx = np.nonzero(er if er.sum() >= 20 else ml)
             region_colors[rid] = np.median(orig_rgb[y0 + my, x0 + mx].astype(np.float64), axis=0)
 
-    # Stage C3: Planar graph + Watertight Spine Junction Relaxation + Subpixel Alignment + Curvature Fairing
-    chains, stride = extract_planar_graph(lmap)
+    chains, _ = extract_planar_graph(lmap)
 
-    # Relax degree-3+ T-junctions where an internal non-dark shadow meets a dark-vs-light lineart spine,
-    # moving ALL incident chains' shared vertex identically so the mesh stays 100% watertight with ZERO step notches!
     jv_inc = defaultdict(list)
     for ci, ch in enumerate(chains):
-        if ch["closed"]:
-            continue
-        jv_inc[ch["v_start"]].append((ci, 0))
-        jv_inc[ch["v_end"]].append((ci, -1))
-    for jv, inc_list in jv_inc.items():
+        if not ch["closed"]:
+            jv_inc[ch["v_start"]].append((ci, 0))
+            jv_inc[ch["v_end"]].append((ci, -1))
+    for inc_list in jv_inc.values():
         if len(inc_list) < 3:
             continue
-        spine = []
-        for ci, end_idx in inc_list:
-            ch = chains[ci]
-            lo, hi = ch["lo"], ch["hi"]
-            is_spine = (lo == 0) or (lo > 0 and hi > 0 and (r_dark[lo] != r_dark[hi]))
-            if is_spine and len(ch["pts"]) >= 4:
-                spine.append((ci, end_idx))
+        spine = [
+            (ci, e) for ci, e in inc_list
+            if ((chains[ci]["lo"] == 0) or (chains[ci]["lo"] > 0 and chains[ci]["hi"] > 0 and r_dark[chains[ci]["lo"]] != r_dark[chains[ci]["hi"]]))
+            and len(chains[ci]["pts"]) >= 4
+        ]
         if len(spine) == 2:
             (c1, e1), (c2, e2) = spine
-            p1 = chains[c1]["pts"][2 if e1 == 0 else -3]
-            p2 = chains[c2]["pts"][2 if e2 == 0 else -3]
+            p1, p2 = chains[c1]["pts"][2 if e1 == 0 else -3], chains[c2]["pts"][2 if e2 == 0 else -3]
             pj = chains[c1]["pts"][e1]
-            # Only relax if the spine flows smoothly across the junction (not a sharp corner!)
-            v1 = pj - p1
-            v2 = p2 - pj
+            v1, v2 = pj - p1, p2 - pj
             n1, n2 = math.hypot(v1[0], v1[1]), math.hypot(v2[0], v2[1])
             if n1 > 1e-6 and n2 > 1e-6 and (v1[0] * v2[0] + v1[1] * v2[1]) / (n1 * n2) > 0.55:
                 target_j = 0.5 * (p1 + p2)
@@ -3022,59 +2501,38 @@ def vectorize_cel_mode(
     offsets_tiny = np.array([-0.7, -0.35, 0.0, 0.35, 0.7], dtype=np.float64)
     for ch in chains:
         pts0 = ch["pts"]
-        n = len(pts0)
-        if n <= 2:
-            ch["spts"] = pts0 / scale
-            continue
-        closed = ch["closed"]
-        lo, hi = ch["lo"], ch["hi"]
-        if (not has_transparency) and lo == 0:
+        n, closed, lo, hi = len(pts0), ch["closed"], ch["lo"], ch["hi"]
+        if n <= 2 or ((not has_transparency) and lo == 0):
             ch["spts"] = pts0 / scale
             continue
         min_a = min(r_area[lo] if lo > 0 else 1e12, r_area[hi] if hi > 0 else 1e12)
         is_micro = (n < 26) or (min_a < 280)
         is_tiny = (n < 44) or (min_a < 750)
-        is_soft_internal = (lo > 0 and hi > 0 and (not r_dark[lo]) and (not r_dark[hi]) and n >= 16)
+        is_soft_internal = (
+            lo > 0 and hi > 0 and (not r_dark[lo]) and (not r_dark[hi]) and n >= 16
+            and _bilinear_sample(grad_map, pts0[:, 0] - 0.5, pts0[:, 1] - 0.5).mean() < 5.5
+        )
         if is_soft_internal:
-            g_ch = _bilinear_sample(grad_map, pts0[:, 0] - 0.5, pts0[:, 1] - 0.5).mean()
-            is_soft_internal = g_ch < 5.5
-        if is_soft_internal:
-            # Silky fairing for subtle internal cel-shadow boundaries (zero torn-paper jaggies!)
             pts = _taubin_pass(pts0, pts0, closed, n_iter=16, lam=0.46, mu=-0.40, max_disp=1.8)
             if n > 28:
-                sigma = min(n / 10.0, 8.0)
-                soft = cv2.GaussianBlur(pts, (1, 0), sigma)
-                if closed:
-                    soft[-1] = soft[0] = 0.5 * (soft[0] + soft[-1])
-                else:
+                soft = _circular_gaussian_blur(pts, min(n / 10.0, 8.0), closed)
+                if not closed:
                     t_lin = np.linspace(0.0, 1.0, n)[:, None]
                     soft += (1.0 - t_lin) * (pts[0] - soft[0]) + t_lin * (pts[-1] - soft[-1])
                 pts = 0.35 * pts + 0.65 * soft
                 if closed:
                     pts[-1] = pts[0]
-            ch["spts"] = pts / scale
-            ch["soft"] = True
+            ch["spts"], ch["soft"] = pts / scale, True
             continue
-        pts = _taubin_pass(pts0, pts0, closed, n_iter=(3 if is_micro else (5 if is_tiny else 12)), lam=0.45, mu=-0.47, max_disp=(0.40 if is_micro else (0.50 if is_tiny else 0.72)))
-        p = pts[:-1] if closed else pts[1:-1]
-        tang = (np.roll(p, -1, axis=0) - np.roll(p, 1, axis=0)) if closed else (pts[2:] - pts[:-2])
-        tlen = np.hypot(tang[:, 0], tang[:, 1])
-        nx = np.where(tlen > 1e-6, -tang[:, 1] / np.maximum(tlen, 1e-6), 0.0)
-        ny = np.where(tlen > 1e-6, tang[:, 0] / np.maximum(tlen, 1e-6), 0.0)
+
+        pts = _taubin_pass(pts0, pts0, closed, n_iter=(3 if is_micro else (5 if is_tiny else 12)), max_disp=(0.40 if is_micro else (0.50 if is_tiny else 0.72)))
+        p, nx, ny = _chain_normals(pts, closed)
         px, py = p[:, 0] - 0.5, p[:, 1] - 0.5
         offs = offsets_tiny if is_tiny else offsets_long
         max_shift = 0.45 if is_micro else (0.52 if is_tiny else 0.65)
         if lo == 0:
             vals = np.stack([_bilinear_sample(alpha, px + s * nx, py + s * ny) for s in offs], axis=1)
-            v = vals - 127.5
-            shift = np.zeros(len(p), dtype=np.float64)
-            for k in range(len(offs) - 1):
-                s0, s1 = offs[k], offs[k + 1]
-                v0, v1 = v[:, k], v[:, k + 1]
-                cross = (v0 <= 0.0) & (v1 >= 0.0) & ((v1 - v0) > 10.0)
-                cand = s0 + (-v0 / np.maximum(v1 - v0, 1e-6)) * (s1 - s0)
-                better = cross & ((shift == 0.0) | (np.abs(cand) < np.abs(shift)))
-                shift = np.where(better, cand, shift)
+            shift = _find_crossing_shift(vals, 127.5, 10.0, offs)
             p_new = p + np.clip(shift, -max_shift, max_shift)[:, None] * np.stack([nx, ny], axis=1)
         else:
             c_lo, c_hi = region_colors[lo], region_colors[hi]
@@ -3086,8 +2544,7 @@ def vectorize_cel_mode(
                 c_left = np.where(aligned[:, None], 0.5 * c_l_loc + 0.5 * c_lo[None, :], c_lo[None, :])
                 c_right = np.where(aligned[:, None], 0.5 * c_r_loc + 0.5 * c_hi[None, :], c_hi[None, :])
             else:
-                c_left = np.broadcast_to(c_lo, (len(p), 3))
-                c_right = np.broadcast_to(c_hi, (len(p), 3))
+                c_left, c_right = np.broadcast_to(c_lo, (len(p), 3)), np.broadcast_to(c_hi, (len(p), 3))
             d_vec = c_right - c_left
             d2 = (d_vec * d_vec).sum(axis=1)
             strong = d2 > 26.0 ** 2
@@ -3096,15 +2553,7 @@ def vectorize_cel_mode(
                     ((_bilinear_sample(orig_rgb, px + s * nx, py + s * ny) - c_left) * d_vec).sum(axis=1) / np.maximum(d2, 1.0)
                     for s in offs
                 ], axis=1)
-                v = t_vals - 0.5
-                shift = np.zeros(len(p), dtype=np.float64)
-                for k in range(len(offs) - 1):
-                    s0, s1 = offs[k], offs[k + 1]
-                    v0, v1 = v[:, k], v[:, k + 1]
-                    cross = strong & (v0 <= 0.0) & (v1 >= 0.0) & ((v1 - v0) > 0.08)
-                    cand = s0 + (-v0 / np.maximum(v1 - v0, 1e-6)) * (s1 - s0)
-                    better = cross & ((shift == 0.0) | (np.abs(cand) < np.abs(shift)))
-                    shift = np.where(better, cand, shift)
+                shift = np.where(strong, _find_crossing_shift(t_vals, 0.5, 0.08, offs), 0.0)
                 p_new = p + np.clip(shift, -max_shift, max_shift)[:, None] * np.stack([nx, ny], axis=1)
             else:
                 p_new = p
@@ -3118,65 +2567,33 @@ def vectorize_cel_mode(
         else:
             pts_al = pts.copy()
             pts_al[1:-1] = p_new
-        # Non-shrinking corner-preserving Taubin fairing removes raster micro-wobble with ZERO shrinkage!
         if is_micro:
             pts_fin = _taubin_pass(pts_al, pts_al, closed, n_iter=3, lam=0.40, mu=-0.42, max_disp=0.30)
         elif is_tiny:
             pts_fin = fair_polyline_corners(pts_al, closed=closed, corner_angle=52.0, corner_win=7, n_iter=8, max_dev=0.40)
         else:
-            n_it = 10 if lo == 0 else 16
-            max_d = 0.36 if lo == 0 else 0.62
-            pts_fin = fair_polyline_corners(pts_al, closed=closed, corner_angle=54.0, corner_win=9, n_iter=n_it, max_dev=max_d)
+            pts_fin = fair_polyline_corners(pts_al, closed=closed, corner_angle=54.0, corner_win=9, n_iter=(10 if lo == 0 else 16), max_dev=(0.36 if lo == 0 else 0.62))
         ch["spts"] = pts_fin / scale
 
-    # Precompute region adjacency, nesting & draw z-order BEFORE chain fitting so we can apply
-    # Tuck-Under Planar Overlap on non-dark sibling seams (ZERO extra seam paths, ZERO cracks!)
     neighbors = defaultdict(set)
     for ch in chains:
-        lo, hi = ch["lo"], ch["hi"]
-        neighbors[lo].add(hi)
-        neighbors[hi].add(lo)
+        neighbors[ch["lo"]].add(ch["hi"])
+        neighbors[ch["hi"]].add(ch["lo"])
 
     dark_webs = {r for r in range(1, n_reg + 1) if r_dark[r] and (0 in neighbors[r]) and r_area[r] >= 8000}
     light_only_outer = {r for r in range(1, n_reg + 1) if (not r_dark[r]) and neighbors[r] == {0}}
+    enclosed_in, children_of, nesting_depth = compute_region_hierarchy(n_reg, neighbors, r_area, excluded=dark_webs)
 
-    enclosed_in = {}
-    children_of = defaultdict(list)
-    for rid in range(1, n_reg + 1):
-        if rid in dark_webs:
-            continue
-        nbs = neighbors[rid]
-        if len(nbs) == 1:
-            p = next(iter(nbs))
-            if p > 0 and r_area[p] > r_area[rid]:
-                enclosed_in[rid] = p
-                children_of[p].append(rid)
-
-    def nesting_depth(r):
-        d, cur, seen = 0, r, set()
-        while cur in enclosed_in and cur not in seen:
-            seen.add(cur)
-            cur = enclosed_in[cur]
-            d += 1
-        return d
-
-    draw_rids = [r for r in range(1, n_reg + 1) if r not in dark_webs]
-    draw_rids.sort(key=lambda r: (nesting_depth(r), 1 if r_dark[r] else 0, -r_area[r]))
+    draw_rids = sorted((r for r in range(1, n_reg + 1) if r not in dark_webs), key=lambda r: (nesting_depth(r), 1 if r_dark[r] else 0, -r_area[r]))
     z_rank = {r: idx + 1 for idx, r in enumerate(draw_rids)}
     for dw in dark_webs:
         z_rank[dw] = 0
 
     def _tuck_chain_into(spts, into_hi, dist=0.55):
-        """Nudge ONLY interior vertices of an open non-dark sibling chain underneath the upper sibling.
-
-        Endpoints stay 100% pinned to preserve exact junctions with dark outlines; forward crack
-        orientation puts `lo` on LEFT (dy,-dx) and `hi` on RIGHT (-dy,+dx).
-        """
         m = len(spts)
         if m < 3:
             return spts
-        chord_tot = math.hypot(spts[-1, 0] - spts[0, 0], spts[-1, 1] - spts[0, 1])
-        d_eff = min(dist, max(0.18, 0.25 * chord_tot))
+        d_eff = min(dist, max(0.18, 0.25 * math.hypot(spts[-1, 0] - spts[0, 0], spts[-1, 1] - spts[0, 1])))
         out = spts.copy()
         tang = spts[2:] - spts[:-2]
         tlen = np.hypot(tang[:, 0], tang[:, 1])
@@ -3189,17 +2606,12 @@ def vectorize_cel_mode(
         out[1:-1, 1] += d_eff * ramp * ny
         return out
 
-    region_chains = defaultdict(list)
-    outer_chains = []
-    outer_raw_chains = []
+    region_chains, outer_raw_chains = defaultdict(list), []
     for ch in chains:
-        lo, hi = ch["lo"], ch["hi"]
-        spts = ch["spts"]
-        closed = ch["closed"]
+        lo, hi, spts, closed = ch["lo"], ch["hi"], ch["spts"], ch["closed"]
         min_a = min(r_area[lo] if lo > 0 else 1e12, r_area[hi] if hi > 0 else 1e12)
         tol = tol_outer if lo == 0 else (1.05 if ch.get("soft") else (tol_small if min_a < 1800 else tol_interior))
-        c_ang = 48.0 if min_a < 1200 else 56.0
-        c_win = 7 if min_a < 1200 else 10
+        c_ang, c_win = (48.0, 7) if min_a < 1200 else (56.0, 10)
         segs_fwd, spt_fwd = fit_chain_segments(spts, closed=closed, tol=tol, corner_angle=c_ang, corner_win=c_win)
         if not segs_fwd:
             continue
@@ -3208,80 +2620,57 @@ def vectorize_cel_mode(
         ang_s_fwd, ang_e_fwd = math.atan2(d_start[1], d_start[0]), math.atan2(d_end[1], d_end[0])
         ang_s_rev, ang_e_rev = math.atan2(-d_end[1], -d_end[0]), math.atan2(-d_start[1], -d_start[0])
 
-        # Tuck-Under Planar Overlap: for non-dark sibling open chains, tuck lower region 0.55px under upper!
         tuck_lo = (
             (not closed) and lo > 0 and hi > 0 and (not r_dark[lo]) and (not r_dark[hi])
             and enclosed_in.get(lo) != hi and enclosed_in.get(hi) != lo and len(spts) >= 3
         )
         if tuck_lo:
-            if z_rank[lo] < z_rank[hi]:
-                # lo is drawn UNDER hi -> tuck lo into hi; hi keeps exact 0.000px boundary!
-                spts_t = _tuck_chain_into(spts, into_hi=True, dist=0.55)
-                t_segs_fwd, t_spt_fwd = fit_chain_segments(spts_t, closed=False, tol=tol * 1.15, corner_angle=c_ang, corner_win=c_win)
-                if t_segs_fwd:
-                    t_segs_rev, t_spt_rev = reverse_segments(t_segs_fwd, t_spt_fwd)
-                    region_chains[lo].append((ch["v_end"], ch["v_start"], t_spt_rev, t_segs_rev, ang_s_rev, ang_e_rev, False, hi))
-                else:
-                    region_chains[lo].append((ch["v_end"], ch["v_start"], spt_rev, segs_rev, ang_s_rev, ang_e_rev, False, hi))
+            lo_under = z_rank[lo] < z_rank[hi]
+            spts_t = _tuck_chain_into(spts, into_hi=lo_under, dist=0.55)
+            t_segs_fwd, t_spt_fwd = fit_chain_segments(spts_t, closed=False, tol=tol * 1.15, corner_angle=c_ang, corner_win=c_win)
+            if lo_under:
+                t_segs_rev, t_spt_rev = reverse_segments(t_segs_fwd, t_spt_fwd) if t_segs_fwd else (segs_rev, spt_rev)
+                region_chains[lo].append((ch["v_end"], ch["v_start"], t_spt_rev, t_segs_rev, ang_s_rev, ang_e_rev, False, hi))
                 region_chains[hi].append((ch["v_start"], ch["v_end"], spt_fwd, segs_fwd, ang_s_fwd, ang_e_fwd, False, lo))
             else:
-                # hi is drawn UNDER lo -> tuck hi into lo; lo keeps exact 0.000px boundary!
-                spts_t = _tuck_chain_into(spts, into_hi=False, dist=0.55)
-                t_segs_fwd, t_spt_fwd = fit_chain_segments(spts_t, closed=False, tol=tol * 1.15, corner_angle=c_ang, corner_win=c_win)
-                if t_segs_fwd:
-                    region_chains[hi].append((ch["v_start"], ch["v_end"], t_spt_fwd, t_segs_fwd, ang_s_fwd, ang_e_fwd, False, lo))
-                else:
-                    region_chains[hi].append((ch["v_start"], ch["v_end"], spt_fwd, segs_fwd, ang_s_fwd, ang_e_fwd, False, lo))
+                if not t_segs_fwd:
+                    t_segs_fwd, t_spt_fwd = segs_fwd, spt_fwd
+                region_chains[hi].append((ch["v_start"], ch["v_end"], t_spt_fwd, t_segs_fwd, ang_s_fwd, ang_e_fwd, False, lo))
                 region_chains[lo].append((ch["v_end"], ch["v_start"], spt_rev, segs_rev, ang_s_rev, ang_e_rev, False, hi))
         else:
             if hi > 0:
                 region_chains[hi].append((ch["v_start"], ch["v_end"], spt_fwd, segs_fwd, ang_s_fwd, ang_e_fwd, closed, lo))
             if lo > 0:
                 region_chains[lo].append((ch["v_end"], ch["v_start"], spt_rev, segs_rev, ang_s_rev, ang_e_rev, closed, hi))
-
         if lo == 0:
-            outer_chains.append((ch["v_start"], ch["v_end"], spt_fwd, segs_fwd, ang_s_fwd, ang_e_fwd, closed, hi))
             outer_raw_chains.append((ch["v_start"], ch["v_end"], spts, ang_s_fwd, ang_e_fwd, closed, hi))
+
     t3 = time.time()
     print(f"[C3] Planar graph & exact-span G1 Bezier fitting ({len(chains)} chains) in {t3-t2:.2f}s", flush=True)
 
-    # Stitch outer silhouette polylines into continuous closed loops BEFORE exact-span G1 fitting
-    # so the outer black contour has ZERO T-junction notches and minimal anchor points!
     def fit_continuous_outer_loops(raw_items, tol_val):
         if not raw_items:
             return ""
-        loops = []
-        open_items = []
-        out_m = defaultdict(list)
+        loops, open_items, out_m = [], [], defaultdict(list)
         for item in raw_items:
-            vs, ve, pts_i, ang_s, ang_e, is_cl, _hi = item
-            if is_cl:
-                loops.append(pts_i)
+            if item[5]:
+                loops.append(item[2])
             else:
                 open_items.append(item)
-                out_m[vs].append(len(open_items) - 1)
+                out_m[item[0]].append(len(open_items) - 1)
         used_o = [False] * len(open_items)
         for idx0 in range(len(open_items)):
             if used_o[idx0]:
                 continue
             used_o[idx0] = True
             vs0, cur_v, pts0_i, _, cur_ang_e, _, _ = open_items[idx0]
-            parts = [pts0_i]
-            steps = 0
+            parts, steps = [pts0_i], 0
             while cur_v != vs0 and steps < len(open_items) + 2:
                 steps += 1
                 cands = [j for j in out_m[cur_v] if not used_o[j]]
                 if not cands:
                     break
-                if len(cands) == 1:
-                    nxt = cands[0]
-                else:
-                    best_j, best_t = cands[0], 1e9
-                    for j in cands:
-                        turn = (open_items[j][3] - cur_ang_e) % (2.0 * math.pi)
-                        if turn < best_t:
-                            best_t, best_j = turn, j
-                    nxt = best_j
+                nxt = cands[0] if len(cands) == 1 else min(cands, key=lambda j: (open_items[j][3] - cur_ang_e) % (2.0 * math.pi))
                 used_o[nxt] = True
                 _, cur_v, pts_n, _, cur_ang_e, _, _ = open_items[nxt]
                 parts.append(pts_n[1:])
@@ -3290,25 +2679,17 @@ def vectorize_cel_mode(
                 if math.hypot(poly[-1, 0] - poly[0, 0], poly[-1, 1] - poly[0, 1]) > 1e-4:
                     poly = np.vstack([poly, poly[0:1]])
                 loops.append(poly)
-        cycles_out = []
-        for poly in loops:
-            segs_l, spt_l = fit_chain_segments(poly, closed=True, tol=tol_val, corner_angle=56.0, corner_win=10)
-            if segs_l:
-                cycles_out.append((spt_l, segs_l))
-        cycles_out = simplify_cycle_lines(cycles_out, tol_l=0.28)
-        return segments_to_svg_d(cycles_out, dec=1)
+        cycles_out = [(spt_l, segs_l) for poly in loops if (res := fit_chain_segments(poly, closed=True, tol=tol_val, corner_angle=56.0, corner_win=10))[0] for segs_l, spt_l in [res]]
+        return segments_to_svg_d(simplify_cycle_lines(cycles_out, tol_l=0.28), dec=1)
 
-    dark_sil_raw = [item for item in outer_raw_chains if item[6] not in light_only_outer]
-    extra_sil_raw = [item for item in outer_raw_chains if item[6] in light_only_outer]
-    dark_sil_d = fit_continuous_outer_loops(dark_sil_raw, tol_outer)
+    dark_sil_d = fit_continuous_outer_loops([it for it in outer_raw_chains if it[6] not in light_only_outer], tol_outer)
+    extra_sil_raw = [it for it in outer_raw_chains if it[6] in light_only_outer]
     extra_sil_d = fit_continuous_outer_loops(extra_sil_raw, tol_outer) if extra_sil_raw else ""
     sil_d = (dark_sil_d + extra_sil_d) if (has_transparency and dark_sil_d) else (fit_continuous_outer_loops(outer_raw_chains, tol_outer) if has_transparency else "")
 
-    defs = []
-    elements = []
+    defs, elements = [], []
     if dark_webs and dark_sil_d:
-        biggest_dw = max(dark_webs, key=lambda r: r_area[r])
-        dw_col = region_colors[biggest_dw]
+        dw_col = region_colors[max(dark_webs, key=lambda r: r_area[r])]
         if has_transparency:
             defs.append(f'<path id="dsil" d="{dark_sil_d}" clip-rule="evenodd"/>')
             extra_clip = f'<path d="{extra_sil_d}" clip-rule="evenodd"/>' if extra_sil_d else ""
@@ -3319,7 +2700,7 @@ def vectorize_cel_mode(
     elif sil_d and has_transparency:
         defs.append(f'<clipPath id="sil"><path d="{sil_d}" clip-rule="evenodd"/></clipPath>')
 
-    n_grads, n_airbrush, n_seams = 0, 0, 0
+    n_grads = n_airbrush = 0
     for rid in draw_rids:
         inc = region_chains.get(rid)
         if not inc or rid not in region_bboxes:
@@ -3339,8 +2720,7 @@ def vectorize_cel_mode(
         if not r_dark[rid]:
             before_d = len(defs)
             fill_str, pred_vals, _ = fit_region_fill(mask_local, orig_rgb, x0, y0, scale, defs)
-            if len(defs) > before_d:
-                n_grads += 1
+            n_grads += int(len(defs) > before_d)
         else:
             fill_str = hex_color(region_colors[rid])
 
@@ -3357,33 +2737,14 @@ def vectorize_cel_mode(
             n_airbrush += len(overlays)
 
         fr_attr = ' fill-rule="evenodd"' if len(cycles) > 1 else ""
-        if overlays:
-            pid, cid = f"p{rid}", f"c{rid}"
-            defs.append(f'<clipPath id="{cid}"><use href="#{pid}"/></clipPath>')
-            elements.append(f'<path id="{pid}" d="{d_str}" fill="{fill_str}"{fr_attr}/>')
-            elements.append(f'<g clip-path="url(#{cid})">{"".join(overlays)}</g>')
-        else:
-            elements.append(f'<path d="{d_str}" fill="{fill_str}"{fr_attr}/>')
+        emit_region_element(rid, d_str, fill_str, overlays, fr_attr, "", defs, elements)
 
-    # Clean Cel Mode: NO post-render polygonal AA sliver overlay and NO separate seam stroke paths!
-    # Every crisp detail is already part of the exact subpixel planar Bezier graph.
-    recovered = 0
-    body = "".join(elements)
-    if sil_d and has_transparency:
-        body = f'<g clip-path="url(#sil)">{body}</g>'
-    defs_s = f"<defs>{''.join(defs)}</defs>" if defs else ""
-    svg = (
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w0} {h0}" '
-        f'width="{w0}" height="{h0}">{defs_s}{body}</svg>'
-    )
-    os.makedirs(os.path.dirname(os.path.abspath(out_svg)), exist_ok=True)
-    with open(out_svg, "w", encoding="utf-8") as f:
-        f.write(svg)
-
+    body = f'<g clip-path="url(#sil)">{"".join(elements)}</g>' if (sil_d and has_transparency) else "".join(elements)
+    write_svg(out_svg, w0, h0, defs, body)
     print(
         f"[C4] Built {out_svg}: {os.path.getsize(out_svg)/1024:.1f} KB, "
-        f"elements={len(elements)}, grads={n_grads}, airbrush={n_airbrush}, "
-        f"recovered_details={recovered} (total {time.time()-t0:.2f}s)",
+        f"elements={len(elements)}, grads={n_grads}, airbrush={n_airbrush} "
+        f"(total {time.time()-t0:.2f}s)",
         flush=True,
     )
     return out_svg
@@ -3393,15 +2754,15 @@ def vectorize_cel_mode(
 # Unified Entry Point
 # ============================================================================
 
-def vectorize_ultra(src_path, out_svg, force_mode=None, **kwargs):
-    mode, info = detect_image_domain(src_path)
+def vectorize_ultra(src_path, out_svg, force_mode=None, max_pixels=DEFAULT_MAX_PIXELS, browser=None, page=None, **kwargs):
+    rgba = load_rgba(src_path, max_pixels=max_pixels)
+    mode, info = detect_image_domain(rgba)
     if force_mode in ("cel", "photo"):
         mode = force_mode
     print(f"[AUTO-DOMAIN] {os.path.basename(src_path)} -> mode='{mode}' {info}", flush=True)
     if mode == "cel":
-        return vectorize_cel_mode(src_path, out_svg, info["has_transparency"], **kwargs)
-    else:
-        return vectorize_photo_mode(src_path, out_svg, info["has_transparency"], **kwargs)
+        return vectorize_cel_mode(rgba, out_svg, info["has_transparency"], max_pixels=max_pixels, **kwargs)
+    return vectorize_photo_mode(rgba, out_svg, info["has_transparency"], max_pixels=max_pixels, browser=browser, page=page, **kwargs)
 
 
 if __name__ == "__main__":
@@ -3410,9 +2771,5 @@ if __name__ == "__main__":
         sys.exit(1)
     src = sys.argv[1]
     out = sys.argv[2] if len(sys.argv) >= 3 and not sys.argv[2].startswith("--") else os.path.splitext(src)[0] + "_ultra.svg"
-    fmode = None
-    if "--mode" in sys.argv:
-        mi = sys.argv.index("--mode")
-        if mi + 1 < len(sys.argv):
-            fmode = sys.argv[mi + 1]
+    fmode = sys.argv[sys.argv.index("--mode") + 1] if ("--mode" in sys.argv and sys.argv.index("--mode") + 1 < len(sys.argv)) else None
     vectorize_ultra(src, out, force_mode=fmode)
