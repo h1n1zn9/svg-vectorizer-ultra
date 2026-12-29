@@ -90,9 +90,11 @@
 
 ### 1. Install Dependencies
 
+Use Python 3.10 or newer. Install the core dependencies with `python -m pip install -r requirements.txt` or install the modules from `pyproject.toml` with `python -m pip install .`. For photo refinement, run both commands below.
+
 ```bash
-pip install numpy opencv-python pillow scikit-image playwright
-playwright install chromium
+python -m pip install ".[photo]"
+python -m playwright install chromium
 ```
 
 > **Note**: `playwright` is only required for the closed-loop residual refinement pass in `photo` mode. Without Chromium (or in `cel` mode), `vectorize_ultra.py` runs cleanly and outputs the full structural + soft-shaded pure SVG without crashing.
@@ -110,6 +112,14 @@ python vectorize_ultra.py input.png
 python vectorize_ultra.py illustration.png out.svg --mode cel
 python vectorize_ultra.py portrait.png out.svg --mode photo
 ```
+
+### Desktop batches, tests and Windows builds
+
+Run `python ultra_gui.py` with Tkinter installed. Select multiple files or drop them on Windows, choose a mode and output folder, then start the batch. Duplicate names get numbered suffixes. Cancel skips queued files. Chromium starts on demand for photo refinement. The CLI accepts `--max-pixels 16000000` to set the input limit.
+
+Run `python -m unittest discover -s tests -v` from the repository root.
+
+To package on Windows x64, run `python -m pip install ".[photo,build]"`, then `python -m playwright install chromium` and `.\build_ultra.ps1` in PowerShell. The script bundles the Chromium headless shell from the default Playwright cache and replaces `Ultra.exe` in the project root.
 
 ---
 
@@ -132,5 +142,5 @@ flowchart LR
 
 ## License
 
-- **Source Code**: The source code ([vectorize_ultra.py](./vectorize_ultra.py)) is licensed under the [MIT License](./LICENSE).
+- **Source Code**: The entire project, including the CLI, GUI, tests, build scripts and documentation, is licensed under the [MIT License](./LICENSE).
 - **Sample Assets**: All sample source images in `examples/` are AI-generated and, together with the showcase SVGs, are provided solely for visual demonstration and benchmarking purposes; they are not covered by the MIT code license.

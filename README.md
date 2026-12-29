@@ -90,9 +90,11 @@
 
 ### 1. 安裝相依套件
 
+請使用 Python 3.10 以上版本。執行 `python -m pip install -r requirements.txt` 安裝核心相依套件，或用 `python -m pip install .` 依照 `pyproject.toml` 安裝模組。若要啟用照片精修，請執行以下兩行。
+
 ```bash
-pip install numpy opencv-python pillow scikit-image playwright
-playwright install chromium
+python -m pip install ".[photo]"
+python -m playwright install chromium
 ```
 
 > **備註**：`playwright` 僅用於 `photo` 模式的閉迴路微細節精修階段。若環境未安裝 Chromium 或僅使用 `cel` 模式，程式仍可正常運作並自動降級保留結構漸層與雙尺度柔光成果。
@@ -110,6 +112,14 @@ python vectorize_ultra.py input.png
 python vectorize_ultra.py illustration.png out.svg --mode cel
 python vectorize_ultra.py portrait.png out.svg --mode photo
 ```
+
+### 桌面批次轉換、測試與 Windows 打包
+
+使用含 Tkinter 的 Python 執行 `python ultra_gui.py`。多選圖片或在 Windows 拖入檔案，選擇模式及輸出資料夾後開始批次轉換。同名輸出會自動加上流水號。取消會略過排隊中的圖片。只有照片精修時才會啟動 Chromium。命令列可用 `--max-pixels 16000000` 設定輸入像素上限。
+
+在專案根目錄執行 `python -m unittest discover -s tests -v` 跑完整測試。
+
+在 Windows x64 的 PowerShell 依序執行 `python -m pip install ".[photo,build]"`、`python -m playwright install chromium`、`.\build_ultra.ps1` 即可打包。腳本會從 Playwright 預設快取納入 Chromium headless shell，並覆寫根目錄的 `Ultra.exe`。
 
 ---
 
@@ -132,5 +142,5 @@ flowchart LR
 
 ## 授權條款（License）
 
-- **程式碼授權**：本專案原始碼（[vectorize_ultra.py](./vectorize_ultra.py)）採用 [MIT License](./LICENSE) 開源授權。
+- **程式碼授權**：整個專案（含命令列、桌面工具、測試、打包腳本與文件）採用 [MIT License](./LICENSE) 開源授權。
 - **示範圖檔說明**：`examples/` 目錄內附帶之測試原圖皆為 AI 生成圖像，連同示範 SVG 成果僅供向量化效果展示與技術基準比對使用，不包含於程式碼 MIT 授權範圍內。

@@ -1,0 +1,12 @@
+[project]
+name = "svg-vectorizer-ultra"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = ["numpy", "opencv-python", "Pillow", "scikit-image"]
+
+[project.optional-dependencies]
+photo = ["playwright"]
+build = ["pyinstaller"]
+
+[tool.setuptools]
+py-modules = ["vectorize_ultra", "ultra_gui"]

@@ -6,6 +6,7 @@ fitting and Chromium feedback. Cel mode preserves the alpha silhouette
 and dark underpainting. Both modes emit only native SVG geometry.
 """
 
+import argparse
 import contextlib
 import functools
 import heapq
@@ -1486,28 +1487,37 @@ def fit_soft_airbrush_overlays(
 @contextlib.contextmanager
 def playwright_session():
     """Reusable Playwright Chromium page for batch vectorization."""
-    browser = None
+    stack = contextlib.ExitStack()
+
+    def close(resource):
+        with contextlib.suppress(Exception):
+            resource.close()
+
     try:
         from playwright.sync_api import sync_playwright
-        with sync_playwright() as pw:
-            browser = pw.chromium.launch()
-            page = browser.new_page()
-            page.set_default_timeout(30000)
-            yield page
+        pw = stack.enter_context(sync_playwright())
+        browser = pw.chromium.launch()
+        stack.callback(close, browser)
+        page = browser.new_page()
+        stack.callback(close, page)
+        page.set_default_timeout(30000)
     except Exception as exc:
+        with contextlib.suppress(Exception):
+            stack.close()
         print(f"    [WARN] Playwright unavailable ({type(exc).__name__}: {exc})", flush=True)
         yield None
+        return
+
+    try:
+        yield page
     finally:
-        if browser is not None:
-            try:
-                browser.close()
-            except Exception:
-                pass
+        with contextlib.suppress(Exception):
+            stack.close()
 
 
 def render_feedback(page, svg, timeout=30000):
     """Render exactly the serialized geometry at device scale 1."""
-    page.set_content('<!doctype html><body style="margin:0;overflow:hidden">' + svg + '</body>', timeout=timeout)
+    page.set_content('<!doctype html><style>html,body{margin:0;padding:0;overflow:hidden}svg{display:block}</style><body>' + svg + '</body>', timeout=timeout)
     png = page.screenshot(timeout=timeout)
     return cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_COLOR)[:, :, ::-1].astype(np.float32)
 
@@ -1572,7 +1582,8 @@ def fit_glaze(target, under, coverage):
 
 def synthesize_residual_details(orig_rgb, canvas, fg_mask, sal_map, threshold, budget):
     """Rank coherent residuals by weighted error reduction per SVG byte."""
-    diff = orig_rgb - canvas
+    canvas_eval = np.where(fg_mask[..., None], canvas, orig_rgb)
+    diff = (orig_rgb - canvas_eval) * fg_mask[..., None]
     lum = diff.mean(2)
     mag = np.sqrt(np.mean(diff * diff, axis=2))
     hot = fg_mask & (mag >= threshold)
@@ -1583,7 +1594,7 @@ def synthesize_residual_details(orig_rgb, canvas, fg_mask, sal_map, threshold, b
     def variance(a):
         return np.maximum(0, local(a * a) - local(a) ** 2)
 
-    denom = 58.5 + variance(orig_rgb.mean(2)) + variance(canvas.mean(2))
+    denom = 58.5 + variance(orig_rgb.mean(2)) + variance(canvas_eval.mean(2))
     merit = mag * mag + 2500 * ((lum - local(lum)) ** 2 * local(1.0 / denom))
     candidates = []
     for sign in (False, True):
@@ -1615,7 +1626,9 @@ def synthesize_residual_details(orig_rgb, canvas, fg_mask, sal_map, threshold, b
         d, cover = detail_shape(mask, x, y, 0.56 if priority > 1.6 else 0.78)
         if not d:
             continue
-        hit = cover > 0
+        hit = (cover > 0) & fg_mask[region]
+        if not hit.any():
+            continue
         target, under = orig_rgb[region][hit], canvas[region][hit]
         fit = fit_glaze(target, under, cover[hit])
         if fit is None:
@@ -1645,7 +1658,8 @@ def soften_transitions(orig, canvas, fg, budget, defs):
 
     raw = slope(orig)
     smooth = cv2.blur(np.minimum(raw, 15), (11, 11))
-    excess = np.maximum(0, slope(canvas) - raw)
+    canvas_eval = np.where(fg[..., None], canvas, orig)
+    excess = np.maximum(0, slope(canvas_eval) - raw)
     weight = np.clip((2.6 - smooth) / 1.5, 0, 1) * fg
     score = cv2.blur(np.minimum(8, excess) ** 2 * weight, (11, 11)) * weight
     maxima = cv2.dilate(score, np.ones((17, 17), np.uint8))
@@ -1659,7 +1673,9 @@ def soften_transitions(orig, canvas, fg, budget, defs):
             region = np.s_[max(0, y - radius):min(h, y + radius + 1), max(0, x - radius):min(w, x + radius + 1)]
             yy, xx = np.ogrid[region]
             cover = np.maximum(0.0, 1 - np.hypot(xx - x, yy - y) / radius)
-            hit = cover > 0
+            hit = (cover > 0) & fg[region]
+            if not hit.any():
+                continue
             a, b = orig[region][hit], canvas[region][hit]
             fit = fit_glaze(a, b, cover[hit])
             if fit is None:
@@ -1682,11 +1698,12 @@ def soften_transitions(orig, canvas, fg, budget, defs):
         defs.append(grad_def)
         shapes.append(circle)
         spent += len(grad_def) + len(circle)
-        canvas[region] += (col - canvas[region]) * (cover[..., None] * alpha)
+        hit = (cover > 0) & fg[region]
+        canvas[region][hit] += (col - canvas[region][hit]) * (cover[hit, None] * alpha)
     return shapes
 
 
-def refine_svg(orig_rgb, fg, sal_map, defs, elements, sil_d, browser=None, page=None):
+def refine_svg(orig_rgb, fg, sal_map, defs, elements, sil_d, browser=None, page=None, page_provider=None):
     h, w = fg.shape
 
     def assemble():
@@ -1708,16 +1725,22 @@ def refine_svg(orig_rgb, fg, sal_map, defs, elements, sil_d, browser=None, page=
 
     def _run_on_page(active_page):
         nonlocal room
+        cancel = getattr(page_provider, "cancel", None)
         count = 0
         active_page.set_viewport_size({"width": w, "height": h})
         active_page.set_default_timeout(30000)
         canvas = render_feedback(active_page, assemble())
+        defs_before = len(defs)
+        if cancel is not None and cancel.is_set() is True:
+            return 0
         transitions = soften_transitions(orig_rgb, canvas, fg_eval, min(30000, room // 12), defs)
         elements.extend(transitions)
-        room -= sum(map(len, transitions))
+        room -= sum(map(len, transitions)) + sum(len(d) for d in defs[defs_before:])
         print(f"    soft transitions: {len(transitions)}", flush=True)
         left = 0
         for threshold, fraction in ((24, 0.22), (13, 0.27), (7, 0.51)):
+            if cancel is not None and cancel.is_set() is True:
+                break
             canvas = render_feedback(active_page, assemble())
             left += int(room * fraction)
             paths = synthesize_residual_details(orig_rgb, canvas, fg_eval, sal_map, threshold, left)
@@ -1738,6 +1761,9 @@ def refine_svg(orig_rgb, fg, sal_map, defs, elements, sil_d, browser=None, page=
                 return _run_on_page(owned_tab)
             finally:
                 owned_tab.close()
+        if page_provider is not None:
+            supplied = page_provider.get_page()
+            return _run_on_page(supplied) if supplied is not None else 0
         with playwright_session() as owned_page:
             if owned_page is None:
                 return 0
@@ -2015,7 +2041,7 @@ def smooth_photo_chains(chains, orig_rgb, region_colors, has_transparency, alpha
 
 def vectorize_photo_mode(
     src_or_rgba, out_svg, has_transparency,
-    n_slic=5200, target_regions=880, max_pixels=DEFAULT_MAX_PIXELS, browser=None, page=None,
+    n_slic=5200, target_regions=880, max_pixels=DEFAULT_MAX_PIXELS, browser=None, page=None, page_provider=None,
 ):
     t0 = time.time()
     rgba0 = (
@@ -2144,7 +2170,7 @@ def vectorize_photo_mode(
     t4 = time.time()
     print(f"[P3] Structural gradients ({n_grads}) + dual-scale soft shading ({n_soft_macro}+{n_soft_fine}) done in {t4-t3:.2f}s (canvas PSNR={psnr_base:.2f} dB)", flush=True)
 
-    details = refine_svg(orig_rgb, fg, sal_map, defs, elements, sil_d, browser=browser, page=page)
+    details = refine_svg(orig_rgb, fg, sal_map, defs, elements, sil_d, browser=browser, page=page, page_provider=page_provider)
     t5 = time.time()
     print(f"[P4] {details} residual shapes in {t5-t4:.2f}s", flush=True)
 
@@ -2580,7 +2606,13 @@ def vectorize_cel_mode(
         neighbors[ch["lo"]].add(ch["hi"])
         neighbors[ch["hi"]].add(ch["lo"])
 
-    dark_webs = {r for r in range(1, n_reg + 1) if r_dark[r] and (0 in neighbors[r]) and r_area[r] >= 8000}
+    dark_cands = [r for r in range(1, n_reg + 1) if r_dark[r] and (0 in neighbors[r]) and r_area[r] >= 8000]
+    dark_webs = set()
+    if dark_cands:
+        anchor = max(dark_cands, key=lambda r: r_area[r])
+        labs = rgb_list_to_lab([region_colors[r] for r in dark_cands])
+        distances = np.linalg.norm(labs - labs[dark_cands.index(anchor)], axis=1)
+        dark_webs = {r for r, delta in zip(dark_cands, distances) if delta < 9.0}
     light_only_outer = {r for r in range(1, n_reg + 1) if (not r_dark[r]) and neighbors[r] == {0}}
     enclosed_in, children_of, nesting_depth = compute_region_hierarchy(n_reg, neighbors, r_area, excluded=dark_webs)
 
@@ -2689,7 +2721,7 @@ def vectorize_cel_mode(
 
     defs, elements = [], []
     if dark_webs and dark_sil_d:
-        dw_col = region_colors[max(dark_webs, key=lambda r: r_area[r])]
+        dw_col = region_colors[anchor]
         if has_transparency:
             defs.append(f'<path id="dsil" d="{dark_sil_d}" clip-rule="evenodd"/>')
             extra_clip = f'<path d="{extra_sil_d}" clip-rule="evenodd"/>' if extra_sil_d else ""
@@ -2754,7 +2786,9 @@ def vectorize_cel_mode(
 # Unified Entry Point
 # ============================================================================
 
-def vectorize_ultra(src_path, out_svg, force_mode=None, max_pixels=DEFAULT_MAX_PIXELS, browser=None, page=None, **kwargs):
+def vectorize_ultra(src_path, out_svg, force_mode=None, max_pixels=DEFAULT_MAX_PIXELS, browser=None, page=None, page_provider=None, **kwargs):
+    if force_mode is not None and force_mode not in ("cel", "photo"):
+        raise ValueError(f"Invalid force_mode: {force_mode!r}")
     rgba = load_rgba(src_path, max_pixels=max_pixels)
     mode, info = detect_image_domain(rgba)
     if force_mode in ("cel", "photo"):
@@ -2762,14 +2796,22 @@ def vectorize_ultra(src_path, out_svg, force_mode=None, max_pixels=DEFAULT_MAX_P
     print(f"[AUTO-DOMAIN] {os.path.basename(src_path)} -> mode='{mode}' {info}", flush=True)
     if mode == "cel":
         return vectorize_cel_mode(rgba, out_svg, info["has_transparency"], max_pixels=max_pixels, **kwargs)
-    return vectorize_photo_mode(rgba, out_svg, info["has_transparency"], max_pixels=max_pixels, browser=browser, page=page, **kwargs)
+    return vectorize_photo_mode(rgba, out_svg, info["has_transparency"], max_pixels=max_pixels, browser=browser, page=page, page_provider=page_provider, **kwargs)
+
+
+def parse_cli_args(argv=None):
+    parser = argparse.ArgumentParser(description="Convert a raster image to SVG.", allow_abbrev=False)
+    parser.add_argument("input")
+    parser.add_argument("output", nargs="?", help="default: <input stem>_ultra.svg")
+    parser.add_argument("--mode", choices=("cel", "photo"), help="default: auto-detect")
+    parser.add_argument("--max-pixels", type=int, default=DEFAULT_MAX_PIXELS,
+                        help="input pixel limit (default: %(default)s)")
+    args = parser.parse_intermixed_args(argv)
+    if args.output is None:
+        args.output = os.path.splitext(args.input)[0] + "_ultra.svg"
+    return args
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("Usage: python vectorize_ultra.py <input.png> [output.svg] [--mode cel|photo]")
-        sys.exit(1)
-    src = sys.argv[1]
-    out = sys.argv[2] if len(sys.argv) >= 3 and not sys.argv[2].startswith("--") else os.path.splitext(src)[0] + "_ultra.svg"
-    fmode = sys.argv[sys.argv.index("--mode") + 1] if ("--mode" in sys.argv and sys.argv.index("--mode") + 1 < len(sys.argv)) else None
-    vectorize_ultra(src, out, force_mode=fmode)
+    args = parse_cli_args()
+    vectorize_ultra(args.input, args.output, force_mode=args.mode, max_pixels=args.max_pixels)
