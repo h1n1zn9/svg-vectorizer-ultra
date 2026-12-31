@@ -54,6 +54,10 @@ class PlaywrightPageProvider:
             self.page.on("crash", self._on_crash)
         return self.page
 
+    def invalidate(self):
+        """Discard the session even if the unresponsive page still looks open."""
+        self.close()
+
     def close(self):
         self.page = None
         self.stack.close()

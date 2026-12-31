@@ -14,12 +14,13 @@ import itertools
 import math
 import os
 import sys
+import tempfile
 import time
 from collections import defaultdict
 
 import cv2
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image
 from skimage import data, feature
 from skimage.segmentation import slic
 
@@ -30,16 +31,56 @@ DEFAULT_MAX_PIXELS = 16_000_000
 # Common Utilities (Image Loading, Color, Formatting, Fast Lab, K-Means++)
 # ============================================================================
 
+def _validate_max_pixels(value):
+    if value is not None and (isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value <= 0):
+        raise ValueError("max_pixels must be a positive integer")
+
+
 def load_rgba(src_path, max_pixels=DEFAULT_MAX_PIXELS):
-    """Open an image once, apply EXIF orientation, and cap extreme dimensions."""
-    with Image.open(src_path) as im:
-        im = ImageOps.exif_transpose(im)
-        if max_pixels and im.width * im.height > max_pixels:
-            scale = math.sqrt(max_pixels / (im.width * im.height))
-            nw = max(1, int(round(im.width * scale)))
-            nh = max(1, int(round(im.height * scale)))
-            resample = getattr(Image, "Resampling", Image).LANCZOS
-            im = im.resize((nw, nh), resample)
+    """Check dimensions before decoding, then resize and orient the pixels."""
+    _validate_max_pixels(max_pixels)
+    try:
+        source = Image.open(src_path)
+    except Image.DecompressionBombError as exc:
+        raise ValueError(f"Image exceeds Pillow's safe decoding limit: {exc}") from exc
+
+    with source as im:
+        w, h = im.size
+        if max_pixels is not None:
+            max_pixels = int(max_pixels)
+            hard_cap = max(max_pixels * 8, 128_000_000)
+            if w * h > hard_cap:
+                raise ValueError(f"Image {w} x {h} exceeds safe decoding limit of {hard_cap} pixels")
+
+        target = None
+        if max_pixels is not None and w * h > max_pixels:
+            scale = math.sqrt(max_pixels / (w * h))
+            nw = min(max_pixels, max(1, round(w * scale)))
+            nh = min(max_pixels // nw, max(1, round(h * scale)))
+            target = (nw, nh)
+            im.draft(im.mode, target)
+
+        # Pillow applies TIFF orientation during load and may swap the dimensions.
+        if im.format == "TIFF":
+            im.load()
+            if target and im.size != (w, h):
+                target = target[::-1]
+
+        # PNG getexif() can load pixels to find metadata after the image data.
+        orientation = im.getexif().get(0x0112, 1)
+        if target is not None:
+            im = im.resize(target, Image.Resampling.LANCZOS)
+        method = {
+            2: Image.Transpose.FLIP_LEFT_RIGHT,
+            3: Image.Transpose.ROTATE_180,
+            4: Image.Transpose.FLIP_TOP_BOTTOM,
+            5: Image.Transpose.TRANSPOSE,
+            6: Image.Transpose.ROTATE_270,
+            7: Image.Transpose.TRANSVERSE,
+            8: Image.Transpose.ROTATE_90,
+        }.get(orientation)
+        if method is not None:
+            im = im.transpose(method)
         return np.array(im.convert("RGBA"))
 
 
@@ -954,6 +995,45 @@ def segments_to_svg_d(cycles, dec=1, close_cycles=True, units=1):
     return "".join(out)
 
 
+def fit_continuous_outer_loops(raw_items, tol_val):
+    if not raw_items:
+        return ""
+    loops, open_items, out_m = [], [], defaultdict(list)
+    for item in raw_items:
+        if item[5]:
+            loops.append(item[2])
+        else:
+            open_items.append(item)
+            out_m[item[0]].append(len(open_items) - 1)
+    used_o = [False] * len(open_items)
+    for idx0 in range(len(open_items)):
+        if used_o[idx0]:
+            continue
+        used_o[idx0] = True
+        vs0, cur_v, pts0_i, _, cur_ang_e, _, _ = open_items[idx0]
+        parts, steps = [pts0_i], 0
+        while cur_v != vs0 and steps < len(open_items) + 2:
+            steps += 1
+            cands = [j for j in out_m[cur_v] if not used_o[j]]
+            if not cands:
+                break
+            in_rev = cur_ang_e + math.pi
+            nxt = min(
+                cands,
+                key=lambda j: ((open_items[j][3] - in_rev) % (2.0 * math.pi)) or (2.0 * math.pi),
+            )
+            used_o[nxt] = True
+            _, cur_v, pts_n, _, cur_ang_e, _, _ = open_items[nxt]
+            parts.append(pts_n[1:])
+        poly = np.vstack(parts)
+        if len(poly) >= 4:
+            if math.hypot(poly[-1, 0] - poly[0, 0], poly[-1, 1] - poly[0, 1]) > 1e-4:
+                poly = np.vstack([poly, poly[0:1]])
+            loops.append(poly)
+    cycles_out = [(spt_l, segs_l) for poly in loops if (res := fit_chain_segments(poly, closed=True, tol=tol_val, corner_angle=56.0, corner_win=10))[0] for segs_l, spt_l in [res]]
+    return segments_to_svg_d(simplify_cycle_lines(cycles_out, tol_l=0.28), dec=1)
+
+
 def stitch_region_cycles(region_id, incident_chains):
     cycles, out_map, open_list = [], defaultdict(list), []
     for item in incident_chains:
@@ -1147,9 +1227,22 @@ def write_svg(out_svg, width, height, defs, body):
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" '
         f'width="{width}" height="{height}">{defs_s}{body}</svg>'
     )
-    os.makedirs(os.path.dirname(os.path.abspath(out_svg)), exist_ok=True)
-    with open(out_svg, "w", encoding="utf-8") as f:
-        f.write(svg)
+    out_dir = os.path.dirname(os.path.abspath(out_svg))
+    os.makedirs(out_dir, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=out_dir, suffix=".svg.tmp", delete=False
+        ) as f:
+            tmp_path = f.name
+            f.write(svg)
+            f.flush()
+        os.replace(tmp_path, out_svg)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp_path)
     return out_svg
 
 
@@ -1769,6 +1862,9 @@ def refine_svg(orig_rgb, fg, sal_map, defs, elements, sil_d, browser=None, page=
                 return 0
             return _run_on_page(owned_page)
     except Exception as exc:
+        if page_provider is not None:
+            with contextlib.suppress(Exception):
+                page_provider.invalidate()
         print(f"    [WARN] Playwright feedback skipped ({type(exc).__name__}: {exc}); keeping structural SVG.", flush=True)
         return 0
 
@@ -2680,40 +2776,6 @@ def vectorize_cel_mode(
     t3 = time.time()
     print(f"[C3] Planar graph & exact-span G1 Bezier fitting ({len(chains)} chains) in {t3-t2:.2f}s", flush=True)
 
-    def fit_continuous_outer_loops(raw_items, tol_val):
-        if not raw_items:
-            return ""
-        loops, open_items, out_m = [], [], defaultdict(list)
-        for item in raw_items:
-            if item[5]:
-                loops.append(item[2])
-            else:
-                open_items.append(item)
-                out_m[item[0]].append(len(open_items) - 1)
-        used_o = [False] * len(open_items)
-        for idx0 in range(len(open_items)):
-            if used_o[idx0]:
-                continue
-            used_o[idx0] = True
-            vs0, cur_v, pts0_i, _, cur_ang_e, _, _ = open_items[idx0]
-            parts, steps = [pts0_i], 0
-            while cur_v != vs0 and steps < len(open_items) + 2:
-                steps += 1
-                cands = [j for j in out_m[cur_v] if not used_o[j]]
-                if not cands:
-                    break
-                nxt = cands[0] if len(cands) == 1 else min(cands, key=lambda j: (open_items[j][3] - cur_ang_e) % (2.0 * math.pi))
-                used_o[nxt] = True
-                _, cur_v, pts_n, _, cur_ang_e, _, _ = open_items[nxt]
-                parts.append(pts_n[1:])
-            poly = np.vstack(parts)
-            if len(poly) >= 4:
-                if math.hypot(poly[-1, 0] - poly[0, 0], poly[-1, 1] - poly[0, 1]) > 1e-4:
-                    poly = np.vstack([poly, poly[0:1]])
-                loops.append(poly)
-        cycles_out = [(spt_l, segs_l) for poly in loops if (res := fit_chain_segments(poly, closed=True, tol=tol_val, corner_angle=56.0, corner_win=10))[0] for segs_l, spt_l in [res]]
-        return segments_to_svg_d(simplify_cycle_lines(cycles_out, tol_l=0.28), dec=1)
-
     dark_sil_d = fit_continuous_outer_loops([it for it in outer_raw_chains if it[6] not in light_only_outer], tol_outer)
     extra_sil_raw = [it for it in outer_raw_chains if it[6] in light_only_outer]
     extra_sil_d = fit_continuous_outer_loops(extra_sil_raw, tol_outer) if extra_sil_raw else ""
@@ -2786,9 +2848,22 @@ def vectorize_cel_mode(
 # Unified Entry Point
 # ============================================================================
 
+def _validate_paths(src_path, out_svg):
+    if not isinstance(src_path, (str, bytes, os.PathLike)) or not isinstance(out_svg, (str, bytes, os.PathLike)):
+        return
+    try:
+        same = os.path.samefile(src_path, out_svg)
+    except OSError:
+        same = os.path.normcase(os.path.realpath(src_path)) == os.path.normcase(os.path.realpath(out_svg))
+    if same:
+        raise ValueError("Input and output must refer to different files")
+
+
 def vectorize_ultra(src_path, out_svg, force_mode=None, max_pixels=DEFAULT_MAX_PIXELS, browser=None, page=None, page_provider=None, **kwargs):
     if force_mode is not None and force_mode not in ("cel", "photo"):
         raise ValueError(f"Invalid force_mode: {force_mode!r}")
+    _validate_max_pixels(max_pixels)
+    _validate_paths(src_path, out_svg)
     rgba = load_rgba(src_path, max_pixels=max_pixels)
     mode, info = detect_image_domain(rgba)
     if force_mode in ("cel", "photo"):
@@ -2799,16 +2874,29 @@ def vectorize_ultra(src_path, out_svg, force_mode=None, max_pixels=DEFAULT_MAX_P
     return vectorize_photo_mode(rgba, out_svg, info["has_transparency"], max_pixels=max_pixels, browser=browser, page=page, page_provider=page_provider, **kwargs)
 
 
+def positive_int(value):
+    try:
+        result = int(value)
+        _validate_max_pixels(result)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a positive integer") from None
+    return result
+
+
 def parse_cli_args(argv=None):
     parser = argparse.ArgumentParser(description="Convert a raster image to SVG.", allow_abbrev=False)
     parser.add_argument("input")
     parser.add_argument("output", nargs="?", help="default: <input stem>_ultra.svg")
     parser.add_argument("--mode", choices=("cel", "photo"), help="default: auto-detect")
-    parser.add_argument("--max-pixels", type=int, default=DEFAULT_MAX_PIXELS,
+    parser.add_argument("--max-pixels", type=positive_int, default=DEFAULT_MAX_PIXELS,
                         help="input pixel limit (default: %(default)s)")
     args = parser.parse_intermixed_args(argv)
     if args.output is None:
         args.output = os.path.splitext(args.input)[0] + "_ultra.svg"
+    try:
+        _validate_paths(args.input, args.output)
+    except ValueError as exc:
+        parser.error(str(exc))
     return args
 
 

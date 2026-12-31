@@ -1,5 +1,6 @@
 import contextlib
 import io
+import os
 from pathlib import Path
 import runpy
 import sys
@@ -28,6 +29,112 @@ class Regressions(unittest.TestCase):
         self.rgb[self.fg] = 80
         self.canvas = np.where(self.fg[..., None], self.rgb, 255)
         self.sal = np.ones(self.fg.shape, np.float32)
+
+    def test_header_limit_before_decode(self):
+        image = MagicMock()
+        image.__enter__.return_value = image
+        image.size = (16000, 8001)
+        with patch.object(Image, "open", return_value=image):
+            with self.assertRaisesRegex(ValueError, "16000 x 8001.*128000000"):
+                v.load_rgba("large.png")
+        for method in (image.load, image.getexif, image.draft, image.resize, image.convert):
+            method.assert_not_called()
+        with patch.object(Image, "open", side_effect=Image.DecompressionBombError("too large")):
+            with self.assertRaisesRegex(ValueError, "safe decoding limit"):
+                v.load_rgba("bomb.jpg")
+
+    def test_draft_before_decode_and_orientation(self):
+        src = self.folder / "rotated.jpg"
+        img = Image.new("RGB", (80, 40), "red")
+        img.paste("blue", (0, 0, 40, 40))
+        exif = Image.Exif()
+        exif[0x0112] = 6
+        img.save(src, exif=exif)
+        with Image.open(src) as image:
+            def draft(mode, size):
+                self.assertTrue(image.tile)
+                return original(mode, size)
+            original = image.draft
+            with patch.object(Image, "open", return_value=image), patch.object(image, "draft", side_effect=draft) as spy:
+                result = v.load_rgba(src, 200)
+            spy.assert_called_once_with("RGB", (20, 10))
+        self.assertEqual(result.shape, (20, 10, 4))
+        self.assertGreater(result[0, 0, 2], 220)
+        self.assertGreater(result[-1, 0, 0], 220)
+
+    def test_invalid_limits(self):
+        for limit in (0, -10, 1.5):
+            with self.assertRaisesRegex(ValueError, "positive integer"):
+                v.load_rgba("missing", limit)
+            with self.assertRaisesRegex(ValueError, "positive integer"):
+                v.vectorize_ultra("missing", self.out, max_pixels=limit)
+            self.assert_cli_error(["missing", "--max-pixels", str(limit)], "positive integer")
+
+    def assert_cli_error(self, args, message):
+        with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as ex:
+            v.parse_cli_args(args)
+        self.assertEqual(ex.exception.code, 2)
+        self.assertIn(message, err.getvalue())
+
+    def test_reject_source_aliases(self):
+        src = self.folder / "source.png"
+        src.write_bytes(b"original")
+        aliases = [src, os.path.relpath(src), self.out]
+        os.link(src, self.out)
+        if os.name == "nt":
+            aliases.append(src.with_name("SOURCE.PNG"))
+        for alias in aliases:
+            self.assert_cli_error([str(src.resolve()), str(alias)], "different files")
+            with self.assertRaisesRegex(ValueError, "different files"):
+                v.vectorize_ultra(src.resolve(), alias)
+        self.assertEqual(src.read_bytes(), b"original")
+        self.assert_cli_error(["missing.png", "./missing.png"], "different files")
+
+    def test_atomic_replace(self):
+        self.out.write_bytes(b"original")
+
+        def fail(tmp, dest):
+            self.assertEqual(Path(tmp).parent, self.out.resolve().parent)
+            self.assertTrue(tmp.endswith(".svg.tmp"))
+            self.assertEqual(ET.parse(tmp).getroot().get("width"), "10")
+            self.assertEqual(dest, self.out)
+            raise OSError("replace failed")
+
+        with patch.object(os, "replace", side_effect=fail), self.assertRaisesRegex(OSError, "replace failed"):
+            v.write_svg(self.out, 10, 20, [], "")
+        self.assertEqual(self.out.read_bytes(), b"original")
+        self.assertEqual(list(self.folder.iterdir()), [self.out])
+        v.write_svg(self.out, 10, 20, [], "")
+        self.assertEqual(ET.parse(self.out).getroot().get("height"), "20")
+        self.assertEqual(list(self.folder.iterdir()), [self.out])
+
+    def test_diagonal_outer_loops(self):
+        squares = [
+            [(0, -1), (0, 0), (1, 0), (1, -1), (0, -1)],
+            [(0, 1), (0, 0), (-1, 0), (-1, 1), (0, 1)],
+        ]
+        chains = []
+        for region, square in enumerate(squares, 1):
+            for a, b in zip(square, square[1:]):
+                angle = np.arctan2(b[1] - a[1], b[0] - a[0])
+                chains.append((a, b, np.array([a, b]), angle, angle, False, region))
+        with patch.object(v, "fit_chain_segments", return_value=([], None)) as fit:
+            v.fit_continuous_outer_loops(chains, 0.1)
+        self.assertEqual(fit.call_count, 2)
+        for call, square in zip(fit.call_args_list, squares):
+            np.testing.assert_array_equal(call.args[0], square)
+
+    def test_timeout_discards_open_page(self):
+        stale, fresh = Mock(), Mock()
+        stale.is_closed.return_value = False
+        provider = gui.PlaywrightPageProvider()
+        self.addCleanup(provider.close)
+        with patch.object(v, "playwright_session", side_effect=[contextlib.closing(stale), contextlib.closing(fresh)]), patch.object(
+            v, "render_feedback", side_effect=TimeoutError("stalled")
+        ):
+            self.assertEqual(v.refine_svg(self.rgb, self.fg, self.sal, [], [], "", page_provider=provider), 0)
+            stale.close.assert_called_once()
+            self.assertIs(provider.get_page(), fresh)
 
     def test_transparent_square(self):
         defs = []
